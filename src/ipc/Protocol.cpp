@@ -17,6 +17,13 @@ bool OverlappedIo(HANDLE h, bool isWrite, void* buf, DWORD n, DWORD timeoutMs, D
     BOOL ok = isWrite ? WriteFile(h, buf, n, nullptr, &ov) : ReadFile(h, buf, n, nullptr, &ov);
     if (!ok) {
         const DWORD e = GetLastError();
+        if (e == ERROR_MORE_DATA && !isWrite) {
+            DWORD got = 0;
+            GetOverlappedResult(h, &ov, &got, FALSE);
+            if (transferred) *transferred = got;
+            CloseHandle(ov.hEvent);
+            return true;
+        }
         if (e != ERROR_IO_PENDING) {
             CloseHandle(ov.hEvent);
             SetLastError(e);
@@ -24,15 +31,24 @@ bool OverlappedIo(HANDLE h, bool isWrite, void* buf, DWORD n, DWORD timeoutMs, D
         }
         const DWORD w = WaitForSingleObject(ov.hEvent, timeoutMs);
         if (w != WAIT_OBJECT_0) {
+            // 取消异步 I/O 后必须等到内核真正完成释放 OVERLAPPED，否则会损坏栈内存
             CancelIoEx(h, &ov);
-            WaitForSingleObject(ov.hEvent, 1000);
+            DWORD dummy = 0;
+            GetOverlappedResult(h, &ov, &dummy, TRUE);
             CloseHandle(ov.hEvent);
             SetLastError(ERROR_TIMEOUT);
             return false;
         }
         DWORD got = 0;
         if (!GetOverlappedResult(h, &ov, &got, FALSE)) {
+            const DWORD ge = GetLastError();
+            if (ge == ERROR_MORE_DATA && !isWrite) {
+                if (transferred) *transferred = got;
+                CloseHandle(ov.hEvent);
+                return true;
+            }
             CloseHandle(ov.hEvent);
+            SetLastError(ge);
             return false;
         }
         if (transferred) *transferred = got;

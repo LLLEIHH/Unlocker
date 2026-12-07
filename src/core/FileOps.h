@@ -27,8 +27,10 @@ struct ItemResult {
     std::wstring path;
     bool         ok             = false;
     bool         skipped        = false;
+    bool         policyDenied   = false; // 命中黑名单 Deny（避免与 Win32 错误码 4 混淆）
+    bool         needConfirm    = false; // 需二次确认且未确认（避免与 Win32 错误码 7 混淆）
     bool         rebootRequired = false;
-    DWORD        code           = 0;     // Win32 错误码；语义码见 ExitCode
+    DWORD        code           = 0;     // Win32 错误码；跳过项见 policyDenied / needConfirm
     int          level          = -1;    // 实际用到的策略层级
     std::wstring rule;                   // 命中规则（BL-xxx）
     std::wstring message;

@@ -7,12 +7,12 @@
 namespace ul {
 
 std::wstring ToLower(std::wstring s) {
-    for (auto& c : s) c = static_cast<wchar_t>(std::towlower(c));
+    if (!s.empty()) CharLowerBuffW(s.data(), static_cast<DWORD>(s.size()));
     return s;
 }
 
 std::wstring ToUpper(std::wstring s) {
-    for (auto& c : s) c = static_cast<wchar_t>(std::towupper(c));
+    if (!s.empty()) CharUpperBuffW(s.data(), static_cast<DWORD>(s.size()));
     return s;
 }
 
@@ -78,8 +78,10 @@ std::vector<std::wstring> Split(const std::wstring& s, wchar_t sep) {
 
 std::wstring NormalizeSeparators(std::wstring s) {
     for (auto& c : s) if (c == L'/') c = L'\\';
-    if (s.size() > 3) {  // 保留 "C:\"
-        while (!s.empty() && s.back() == L'\\') s.pop_back();
+    // 保留盘符卷根 "C:\"，避免 "C:\\\\" 被剥成 "C:"
+    const size_t minLen = (s.size() >= 3 && s[1] == L':' && s[2] == L'\\') ? 3u : 0u;
+    while (s.size() > minLen && !s.empty() && s.back() == L'\\') {
+        s.pop_back();
     }
     return s;
 }
@@ -90,15 +92,19 @@ bool IsUncPath(const std::wstring& path) {
 
 bool IsVolumeRoot(const std::wstring& path) {
     // 允许 "C:\" 与 "C:"
-    if (path.size() == 2 && path[1] == L':') return true;
-    if (path.size() == 3 && path[1] == L':' && path[2] == L'\\') return true;
+    if (path.size() < 2) return false;
+    const bool alpha = (path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z');
+    if (!alpha || path[1] != L':') return false;
+    if (path.size() == 2) return true;
+    if (path.size() == 3 && path[2] == L'\\') return true;
     return false;
 }
 
 bool IsDevicePath(const std::wstring& path) {
-    std::wstring p = ToLower(path);
-    if (IStartsWith(p, L"\\\\?\\") || IStartsWith(p, L"\\??\\")) return true;
-    return IStartsWith(p, L"\\device\\");
+    if (IStartsWith(path, L"\\\\?\\") || IStartsWith(path, L"\\\\.\\") || IStartsWith(path, L"\\??\\")) {
+        return true;
+    }
+    return IStartsWith(path, L"\\device\\");
 }
 
 std::wstring FormatSize(unsigned long long bytes) {

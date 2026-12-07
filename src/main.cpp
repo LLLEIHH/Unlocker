@@ -22,19 +22,21 @@
 
 namespace {
 
-std::vector<std::wstring> SplitArgs() {
-    int argc = 0;
-    std::vector<std::wstring> out;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (!argv) return out;
-    for (int i = 1; i < argc; ++i) out.emplace_back(argv[i]);
-    LocalFree(argv);
-    return out;
+bool HasFlag(int argc, wchar_t** argv, const wchar_t* flag) {
+    for (int i = 1; i < argc; ++i) {
+        if (_wcsicmp(argv[i], flag) == 0) return true;
+    }
+    return false;
 }
 
-bool HasFlag(const std::vector<std::wstring>& args, const wchar_t* flag) {
-    for (const auto& a : args) if (_wcsicmp(a.c_str(), flag) == 0) return true;
-    return false;
+// 兼容 Explorer 右键在盘符根目录展开 "%V" 为 "C:\" 被 CommandLineToArgvW 转义成 C:" 的情况
+std::wstring SanitizeShellArg(std::wstring a) {
+    if (a.size() == 3 &&
+        ((a[0] >= L'A' && a[0] <= L'Z') || (a[0] >= L'a' && a[0] <= L'z')) &&
+        a[1] == L':' && a[2] == L'"') {
+        a[2] = L'\\';
+    }
+    return a;
 }
 
 }  // namespace
@@ -45,7 +47,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 1;
 
-    if (HasFlag(std::vector<std::wstring>(argv + 1, argv + argc), L"--worker")) {
+    if (HasFlag(argc, argv, L"--worker")) {
         const int rc = ul::WorkerMain(argc, argv);
         LocalFree(argv);
         return rc;
@@ -59,11 +61,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
 
     // GUI：单实例按会话语义（Local\ 而不是 Global\）
     HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\Unlocker.Instance");
-    std::vector<std::wstring> paths(argv + 1, argv + argc);
+    std::vector<std::wstring> paths;
+    paths.reserve(argc > 1 ? static_cast<size_t>(argc - 1) : 0u);
+    for (int i = 1; i < argc; ++i) paths.push_back(SanitizeShellArg(argv[i]));
     LocalFree(argv);
 
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (!paths.empty()) ul::SendPathsToRunningInstance(paths);
+        // 即使无路径参数也要唤醒已有实例（激活/还原窗口）
+        ul::SendPathsToRunningInstance(paths);
         CloseHandle(mutex);
         return 0;
     }

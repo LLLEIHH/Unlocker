@@ -125,13 +125,22 @@ std::wstring Tf(Str fmt, ...) {
     const wchar_t* format = T(fmt);
     if (!format || !*format) return std::wstring();
 
-    wchar_t buf[1024]{};
     va_list ap;
     va_start(ap, fmt);
-    const int n = _vsnwprintf_s(buf, _TRUNCATE, format, ap);
+    va_list apCopy;
+    va_copy(apCopy, ap);
+    const int needed = _vscwprintf(format, apCopy);
+    va_end(apCopy);
+
+    std::wstring out;
+    if (needed > 0) {
+        out.resize(static_cast<size_t>(needed));
+        const int n = _vsnwprintf_s(out.data(), out.size() + 1, out.size(), format, ap);
+        if (n < 0) out.clear();
+        else out.resize(static_cast<size_t>(n));
+    }
     va_end(ap);
-    if (n <= 0) return std::wstring();
-    return std::wstring(buf, static_cast<size_t>(n));
+    return out;
 }
 
 #ifdef UNLOCKER_LEGACY_LANG_API

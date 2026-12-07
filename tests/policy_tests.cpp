@@ -7,8 +7,10 @@
 #include <string>
 #include <vector>
 
+#include "common/Lang.h"
 #include "common/Log.h"
 #include "common/StringUtil.h"
+#include "core/FileOps.h"
 #include "core/PathResolver.h"
 #include "core/PolicyGuard.h"
 
@@ -145,12 +147,14 @@ int wmain() {
 
     // T21 junction 重定向
     std::wstring junction = root + L"\\win";
+    RemoveDirectoryW(junction.c_str());
     std::wstring cmdline = L"cmd.exe /c mklink /J \"" + junction + L"\" \"C:\\Windows\" >nul 2>&1";
     _wsystem(cmdline.c_str());
     DWORD attrs = GetFileAttributesW(junction.c_str());
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
         ExpectVerdict(junction + L"\\System32\\ntoskrnl.exe", Verdict::Deny, L"BL-003",
                       L"T21 junction 重定向 -> Deny BL-003");
+        RemoveDirectoryW(junction.c_str());   // 清理指向 C:\Windows 的临时 junction
     } else {
         Check(true, L"T21 junction 创建被跳过（无权限），跳过用例");
     }
@@ -170,6 +174,82 @@ int wmain() {
               L"exe=" + id1 + L" link=" + id2);
         if (ok2) {
             ExpectVerdict(link, Verdict::Deny, nullptr, L"T22 硬链接指向自身 exe -> Deny");
+            DeleteFileW(link.c_str());
+        }
+    }
+
+    // BL-012：目录自身与子项均须拦截，且不误伤相似前缀
+    ExpectVerdict(L"C:\\System Volume Information", Verdict::Deny, L"BL-012",
+                  L"BL-012 目录自身 -> Deny BL-012");
+    ExpectVerdict(L"C:\\System Volume Information\\tracking.log", Verdict::Deny, L"BL-012",
+                  L"BL-012 子项 -> Deny BL-012");
+    {
+        PolicyResult r = PolicyGuard::Evaluate(L"C:\\System Volume Information2\\a.txt");
+        Check(!r.Denied(), L"BL-012 不误伤 System Volume Information2", Describe(r));
+    }
+
+    // BL-014：程序所在目录自身与祖先目录均须拦截
+    ExpectVerdict(PathResolver::SelfDir(), Verdict::Deny, L"BL-014",
+                  L"BL-014 程序所在目录自身 -> Deny BL-014");
+
+    // 包含硬禁子规则的祖先目录（C:\Windows / C:\Windows\System32）升级为 Deny
+    {
+        PolicyResult rw = PolicyGuard::Evaluate(L"C:\\Windows");
+        Check(rw.Denied(), L"硬禁祖先目录 C:\\Windows -> Deny", Describe(rw));
+        PolicyResult rs = PolicyGuard::Evaluate(L"C:\\Windows\\System32");
+        Check(rs.Denied(), L"硬禁祖先目录 C:\\Windows\\System32 -> Deny", Describe(rs));
+    }
+
+    // EvaluateProcess 对空路径 / System PID 4 必须 fail-closed
+    {
+        PolicyResult rp = PolicyGuard::EvaluateProcess(L"", 4);
+        Check(rp.Denied(), L"EvaluateProcess 空路径/System -> Deny", Describe(rp));
+    }
+
+    // StringUtil & Tf 回归
+    {
+        Check(NormalizeSeparators(L"C:\\\\\\\\") == L"C:\\",
+              L"NormalizeSeparators 保留卷根 C:\\");
+        std::wstring longStr(1500, L'a');
+        std::wstring formatted = Tf(Str::ErrWithCodeFmt, longStr.c_str(), L"0x00000005");
+        Check(formatted.size() > 1500, L"Tf() 超过 1024 字符不截断也不返回空");
+    }
+
+    // FileOps 改名斜杠穿越 / 目标黑名单 / 复制自递归防护
+    {
+        ApplyOptions opts;
+        opts.quiet = true;
+        BatchResult r1 = FileOps::Rename(plain, L"../evil.txt", opts, nullptr);
+        Check(r1.failCount == 1 && r1.items.front().code == ERROR_INVALID_NAME,
+              L"FileOps::Rename 拦截含 / 的路径穿越新名");
+
+        BatchResult r2 = FileOps::Copy({plain}, L"C:\\Windows\\System32\\drivers", opts, nullptr);
+        Check(r2.skipCount == 1 && r2.items.front().policyDenied,
+              L"FileOps::Copy 目标为受保护目录时被黑名单拒绝");
+
+        std::wstring cycDir = root + L"\\CycleTest";
+        std::wstring cycSub = cycDir + L"\\Sub";
+        EnsureDir(cycDir);
+        EnsureDir(cycSub);
+        BatchResult r3 = FileOps::Copy({cycDir}, cycSub, opts, nullptr);
+        Check(r3.failCount == 1 && r3.items.front().code == ERROR_INVALID_PARAMETER,
+              L"FileOps::Copy 拦截复制目录到自身子目录");
+        RemoveDirectoryW(cycSub.c_str());
+        RemoveDirectoryW(cycDir.c_str());
+    }
+
+    // 符号链接（Symlink）解析回归（需要开发者模式或管理员权限，无权限时优雅跳过）
+    {
+        std::wstring sym = root + L"\\sym_kernel.exe";
+        DeleteFileW(sym.c_str());
+        if (CreateSymbolicLinkW(sym.c_str(), L"C:\\Windows\\System32\\ntoskrnl.exe", 0)) {
+            std::wstring resolved = PathResolver::ResolveReparseLoops(sym);
+            Check(IEquals(resolved, L"C:\\Windows\\System32\\ntoskrnl.exe"),
+                  L"Symlink ResolveReparseLoops 正确解引用（含 4 字节 Flags 偏移）", resolved);
+            ExpectVerdict(sym, Verdict::Deny, L"BL-003", L"Symlink 指向 ntoskrnl -> Deny BL-003");
+            DeleteFileW(sym.c_str());
+        } else {
+            Check(true, L"Symlink 创建被跳过（无权限），跳过用例");
         }
     }
 

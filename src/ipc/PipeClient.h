@@ -28,6 +28,8 @@ public:
                  DWORD timeoutMs = 120000);
 
     void Stop();
+    // 强行取消正在阻塞的管道读写（可从另一线程在退出窗口时调用，避免死锁）
+    void CancelActiveIo();
     bool Connected() const { return pipe_ != nullptr && hello_; }
     bool WorkerAlive();
     DWORD WorkerPid() const;

@@ -38,22 +38,14 @@ std::wstring LoadLastDir() {
     return {};
 }
 
-void RememberFromResults(IFileOpenDialog* dlg) {
-    IShellItem* item = nullptr;
-    if (SUCCEEDED(dlg->GetResult(&item)) && item) {
-        PWSTR p = nullptr;
-        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p) {
-            std::wstring path = p;
-            CoTaskMemFree(p);
-            if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES &&
-                (GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_DIRECTORY)) {
-                SaveLastDir(path);
-            } else {
-                size_t pos = path.find_last_of(L'\\');
-                if (pos != std::wstring::npos) SaveLastDir(path.substr(0, pos));
-            }
-        }
-        item->Release();
+void RememberFromPath(const std::wstring& path) {
+    if (path.empty()) return;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        SaveLastDir(path);
+    } else {
+        const size_t pos = path.find_last_of(L'\\');
+        if (pos != std::wstring::npos) SaveLastDir(path.substr(0, pos));
     }
 }
 
@@ -91,7 +83,8 @@ std::vector<std::wstring> CollectResults(IFileOpenDialog* dlg) {
         if (it) it->Release();
     }
     items->Release();
-    RememberFromResults(dlg);
+    // FOS_ALLOWMULTISELECT 下 GetResult() 在多选时必定失败，直接从 GetResults() 的首项记目录
+    if (!out.empty()) RememberFromPath(out.front());
     return out;
 }
 

@@ -2,6 +2,7 @@
 
 #include <string>
 
+#include "common/Lang.h"
 #include "common/Log.h"
 #include "common/StringUtil.h"
 #include "core/HandleScanner.h"
@@ -25,6 +26,7 @@ std::wstring ArgValue(const std::wstring& arg, const wchar_t* key) {
 
 int WorkerMain(int argc, wchar_t** argv) {
     LogInit(L"Unlocker");
+    LoadLangPreference();
 
     WorkerContext ctx;
     for (int i = 1; i < argc; ++i) {
@@ -51,6 +53,7 @@ int WorkerMain(int argc, wchar_t** argv) {
          L" parent=" + std::to_wstring(ctx.expectedUiPid));
 
     PathResolver::Init();
+    HandleScanner::SetExcludedPid(ctx.expectedUiPid);
     std::wstring err;
     if (!PolicyGuard::Init(&err)) {
         // fail-closed：即使规则表自检失败也不退出，让每次裁决都返回 Deny

@@ -49,6 +49,5 @@ jobs:
           # `build.cmd single` 单独产出，不走这个工作流。
           path: |
             build/Release/Unlocker.exe
-            build/Release/UnlockerShell.dll
             build/Release/MakeLock.exe
           if-no-files-found: error

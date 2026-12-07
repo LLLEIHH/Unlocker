@@ -61,7 +61,7 @@ void LogWrite(LogLevel level, const std::wstring& msg) {
     SYSTEMTIME st{};
     GetLocalTime(&st);
 
-    // 轮转
+    // 轮转（允许其它进程共享读取/写入/删除，轮转失败时不阻塞后续日志写入）
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (GetFileAttributesExW(g_path.c_str(), GetFileExInfoStandard, &fad)) {
         ULARGE_INTEGER sz{};
@@ -69,17 +69,22 @@ void LogWrite(LogLevel level, const std::wstring& msg) {
         sz.HighPart = fad.nFileSizeHigh;
         if (sz.QuadPart > kMaxLogBytes) {
             std::wstring bak = g_path + L".1";
-            DeleteFileW(bak.c_str());
-            MoveFileW(g_path.c_str(), bak.c_str());
+            MoveFileExW(g_path.c_str(), bak.c_str(), MOVEFILE_REPLACE_EXISTING);
         }
     }
 
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, g_path.c_str(), L"a, ccs=UTF-8") != 0 || !f) return;
-    fwprintf(f, L"%04d-%02d-%02d %02d:%02d:%02d [%s] %s\n",
-             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
-             LevelTag(level), msg.c_str());
-    fclose(f);
+    wchar_t header[64]{};
+    swprintf_s(header, L"%04d-%02d-%02d %02d:%02d:%02d [%s] ",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, LevelTag(level));
+    std::string utf8 = Utf16ToUtf8(std::wstring(header) + msg + L"\r\n");
+
+    HANDLE h = CreateFileW(g_path.c_str(), FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wrote = 0;
+    WriteFile(h, utf8.data(), static_cast<DWORD>(utf8.size()), &wrote, nullptr);
+    CloseHandle(h);
 }
 
 void LogAudit(const wchar_t* tag, const std::wstring& rule, const std::wstring& target,

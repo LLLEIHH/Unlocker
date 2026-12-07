@@ -68,7 +68,6 @@
 | --- | --- | --- |
 | **单文件版（默认交付）** | `Unlocker-Single.exe`（约 730 KB） | Win32 前端 + 静态 CRT，单 exe，不需要运行库、不需要解压 |
 | 常规构建 | `Unlocker.exe`（约 500 KB） | 动态链接 CRT，体积更小，机器上需有 VC++ 运行库 |
-| 可选组件 | `UnlockerShell.dll` | 早期 COM 右键扩展；右键菜单已改为注册表 verb，**这个 DLL 不再需要**，仅为清理旧安装保留 |
 
 ## 从源码构建
 
@@ -96,7 +95,7 @@ src/core/      句柄扫描、占用判定、分级拆锁、文件操作、黑�
 src/common/    字符串 / 路径 / 日志 / 错误映射；多语言表（Lang.h + LangTable.cpp）
 src/ipc/       命名管道 + 提权 worker（三重身份校验）
 src/ui/        Win32 前端：Theme 层、自绘控件、主窗口、设置窗口
-src/shell/     右键菜单注册（HKCU 注册表 verb）+ 旧 COM 扩展
+src/shell/     右键菜单注册（HKCU 注册表 verb，含旧版 COM 注册键清理）
 src/cli/       命令行入口（--list / /u / /d / /r / /m / /c）
 tools/         规则表 CRC、图标生成、语言表生成、产物校验、开发期截图脚本
 tests/         policy / ipc / subtree 三套回归
@@ -155,7 +154,7 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DPython3_EXECUTABLE=<pyth
 cmake --build build --config Release
 ```
 
-产物在 `build\Release\`：`Unlocker.exe`、`UnlockerShell.dll`、`MakeLock.exe`、`policy_tests.exe`、`ipc_tests.exe`、`subtree_tests.exe`。
+产物在 `build\Release\`：`Unlocker.exe`、`MakeLock.exe`、`policy_tests.exe`、`ipc_tests.exe`、`subtree_tests.exe`。
 单文件版用 `build.cmd single`，产物在 `build-single\Release\Unlocker.exe`。
 
 **本机踩到的坑（必须知道）**：环境里同时存在 `HTTP_PROXY` 与 `http_proxy`（大小写重复键）时，

@@ -13,6 +13,7 @@
 #include "common/StringUtil.h"
 #include "core/PathResolver.h"
 #include "core/PolicyGuard.h"
+#include "ipc/PipeClient.h"
 #include "ipc/PipeServer.h"
 #include "ipc/Protocol.h"
 
@@ -29,11 +30,7 @@ void Check(bool ok, const std::wstring& name, const std::wstring& detail = L"") 
 }
 
 std::wstring RandomPipeName() {
-    static const wchar_t* hex = L"0123456789abcdef";
-    std::wstring name = L"\\\\.\\pipe\\Unlocker.W.";
-    srand(GetTickCount());
-    for (int i = 0; i < 32; ++i) name.push_back(hex[rand() % 16]);
-    return name;
+    return PipeClient::MakePipeName();
 }
 
 bool ConnectClient(const std::wstring& name, HANDLE* out) {
@@ -42,7 +39,7 @@ bool ConnectClient(const std::wstring& name, HANDLE* out) {
             HANDLE h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                                    OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
             if (h != INVALID_HANDLE_VALUE) {
-                DWORD mode = PIPE_READMODE_MESSAGE;
+                DWORD mode = PIPE_READMODE_BYTE;
                 SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
                 *out = h;
                 return true;
@@ -88,9 +85,14 @@ struct TestServer {
         return ConnectClient(name, &client);
     }
     void Stop(HANDLE h) {
+        if (client) {
+            CloseHandle(client);
+            client = nullptr;
+        }
         if (thread.joinable()) thread.join();
         (void)h;
     }
+    ~TestServer() { Stop(nullptr); }
 };
 
 std::wstring TempFile(const wchar_t* name) {
@@ -140,9 +142,21 @@ int wmain() {
                 WriteFile(f, "x", 1, &w, nullptr);
                 CloseHandle(f);
             }
-            std::wstring cmd = L"cmd.exe /c start /b \"\" \"" +
-                               (PathResolver::SelfDir() + L"\\MakeLock.exe") + L"\" \"" + target + L"\" 15";
-            _wsystem(cmd.c_str());
+            // 用 CreateProcessW 直接拉起 MakeLock 并受管清理，不残留后台子进程
+            HANDLE lockProc = nullptr;
+            {
+                std::wstring cmd = L"\"" + (PathResolver::SelfDir() + L"\\MakeLock.exe") + L"\" \"" + target + L"\" 15";
+                std::vector<wchar_t> mutableCmd(cmd.begin(), cmd.end());
+                mutableCmd.push_back(L'\0');
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                PROCESS_INFORMATION pi{};
+                if (CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
+                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                    CloseHandle(pi.hThread);
+                    lockProc = pi.hProcess;
+                }
+            }
 
             // 等 MakeLock 真正拿到独占锁再扫描。原来固定 Sleep(600) 在 CI 冷机上偶发失败
             // （子进程还没打开文件就扫了），这里改成轮询：自己打不开文件即说明锁已生效。
@@ -195,6 +209,14 @@ int wmain() {
             Check(gotFinal && hasLocked, L"scan 返回 locked / lockedbykernel 状态", seen);
             Check(sawProgress || gotFinal, L"scan 有进度或最终结果");
 
+            if (lockProc) {
+                TerminateProcess(lockProc, 0);
+                WaitForSingleObject(lockProc, 3000);
+                CloseHandle(lockProc);
+                lockProc = nullptr;
+            }
+            DeleteFileW(target.c_str());
+
             // worker 端重新裁决：删系统文件必须被 BL-001/003 挡下
             json::Value del = json::Value::MakeObject();
             del.Set("id", json::Value::MakeNumber(4));
@@ -217,6 +239,16 @@ int wmain() {
                 }
             }
             Check(denied, L"worker 重校验：删除系统文件被黑名单拒绝（code=4）");
+
+            // Cancel 帧应被实时响应且保持连接不断
+            json::Value cancel = json::Value::MakeObject();
+            cancel.Set("id", json::Value::MakeNumber(6));
+            cancel.Set("op", json::Value::MakeString("cancel"));
+            SendRaw(srv.client, json::Dump(cancel));
+            json::Value cancelAck;
+            Check(Recv(srv.client, &cancelAck) &&
+                      static_cast<int>(cancelAck.GetNumber("id", 0)) == 6,
+                  L"cancel 帧即时响应");
 
             // 未知 op：拒绝并断连
             json::Value bad = json::Value::MakeObject();
@@ -272,6 +304,21 @@ int wmain() {
             srv.client = nullptr;
             srv.Stop(nullptr);
         }
+    }
+
+    // ---------------- 用例 4：JSON 解析器加固（代理对 / 尾随垃圾 / 深度上限）
+    {
+        json::Value v;
+        std::string err;
+        Check(json::Parse("{\"s\":\"\\uD83D\\uDE00\"}", &v, &err) &&
+                  v.GetString("s") == "\xF0\x9F\x98\x80",
+              L"JSON UTF-16 代理对正确解码为 4 字节 UTF-8");
+        Check(!json::Parse("{\"a\":1} garbage", &v, &err),
+              L"JSON 拒绝尾随非法内容");
+        std::string deep(100, '[');
+        deep.append(100, ']');
+        Check(!json::Parse(deep, &v, &err),
+              L"JSON 拒绝超过深度上限的嵌套输入");
     }
 
     wprintf(L"\n=== 结果: %d 通过, %d 失败 ===\n", g_pass, g_fail);

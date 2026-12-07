@@ -13,15 +13,17 @@ namespace {
 
 struct DeviceMap {
     // 设备前缀 -> 盘符（含尾部反斜杠规范），按长度倒序匹配
-    std::vector<std::pair<std::wstring, std::wstring>> entries;  // <\Device\HarddiskVolume3, C:>
+    PathResolver::DeviceMapEntries entries;  // <\Device\HarddiskVolume3, C:>
+    DWORD driveMask = 0;
 };
 
-std::mutex  g_mapMutex;
-DeviceMap   g_map;
-bool        g_inited = false;
+std::mutex g_mapMutex;
+DeviceMap  g_map;
+bool       g_inited = false;
 
 void BuildMapLocked() {
     g_map.entries.clear();
+    g_map.driveMask = GetLogicalDrives();
     wchar_t drives[512]{};
     DWORD n = GetLogicalDriveStringsW(static_cast<DWORD>(std::size(drives)), drives);
     if (n == 0 || n > std::size(drives)) return;
@@ -39,14 +41,100 @@ void BuildMapLocked() {
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
 }
 
+void EnsureMapFreshLocked() {
+    const DWORD mask = GetLogicalDrives();
+    if (!g_inited || mask != g_map.driveMask) {
+        g_inited = true;
+        BuildMapLocked();
+    }
+}
+
+// 避免在栈上分配 64KB 缓冲区并清零：常见路径用 512 字符快路径，超长路径自动走堆分配
+std::wstring CallFullPathName(const std::wstring& p) {
+    wchar_t stackBuf[512];
+    DWORD n = GetFullPathNameW(p.c_str(), static_cast<DWORD>(std::size(stackBuf)), stackBuf, nullptr);
+    if (n == 0) return {};
+    if (n < std::size(stackBuf)) return std::wstring(stackBuf, n);
+    std::wstring heap(n, L'\0');
+    DWORD n2 = GetFullPathNameW(p.c_str(), n, heap.data(), nullptr);
+    if (n2 > 0 && n2 < n) {
+        heap.resize(n2);
+        return heap;
+    }
+    return {};
+}
+
+std::wstring CallLongPathName(const std::wstring& p) {
+    wchar_t stackBuf[512];
+    DWORD n = GetLongPathNameW(p.c_str(), stackBuf, static_cast<DWORD>(std::size(stackBuf)));
+    if (n == 0) return {};
+    if (n < std::size(stackBuf)) return std::wstring(stackBuf, n);
+    std::wstring heap(n, L'\0');
+    DWORD n2 = GetLongPathNameW(p.c_str(), heap.data(), n);
+    if (n2 > 0 && n2 < n) {
+        heap.resize(n2);
+        return heap;
+    }
+    return {};
+}
+
+std::wstring CallShortPathName(const std::wstring& p) {
+    wchar_t stackBuf[512];
+    DWORD n = GetShortPathNameW(p.c_str(), stackBuf, static_cast<DWORD>(std::size(stackBuf)));
+    if (n == 0) return {};
+    if (n < std::size(stackBuf)) return std::wstring(stackBuf, n);
+    std::wstring heap(n, L'\0');
+    DWORD n2 = GetShortPathNameW(p.c_str(), heap.data(), n);
+    if (n2 > 0 && n2 < n) {
+        heap.resize(n2);
+        return heap;
+    }
+    return {};
+}
+
+std::wstring CallFinalPathName(HANDLE h, DWORD flags) {
+    wchar_t stackBuf[512];
+    DWORD n = GetFinalPathNameByHandleW(h, stackBuf, static_cast<DWORD>(std::size(stackBuf)), flags);
+    if (n == 0) return {};
+    if (n < std::size(stackBuf)) return std::wstring(stackBuf, n);
+    std::wstring heap(n, L'\0');
+    DWORD n2 = GetFinalPathNameByHandleW(h, heap.data(), n, flags);
+    if (n2 > 0 && n2 < n) {
+        heap.resize(n2);
+        return heap;
+    }
+    return {};
+}
+
 }  // namespace
 
 bool PathResolver::Init() {
     std::lock_guard<std::mutex> lk(g_mapMutex);
-    if (g_inited) return true;
+    EnsureMapFreshLocked();
+    return !g_map.entries.empty();
+}
+
+void PathResolver::RefreshDeviceMap() {
+    std::lock_guard<std::mutex> lk(g_mapMutex);
     g_inited = true;
     BuildMapLocked();
-    return !g_map.entries.empty();
+}
+
+PathResolver::DeviceMapEntries PathResolver::DeviceMapSnapshot() {
+    std::lock_guard<std::mutex> lk(g_mapMutex);
+    EnsureMapFreshLocked();
+    return g_map.entries;
+}
+
+std::wstring PathResolver::DeviceToDosWithMap(const DeviceMapEntries& map,
+                                              const std::wstring& devicePath) {
+    for (const auto& [dev, letter] : map) {
+        if (IStartsWith(devicePath, dev)) {
+            if (devicePath.size() > dev.size() && devicePath[dev.size()] != L'\\') continue;
+            return letter + devicePath.substr(dev.size());
+        }
+    }
+    return {};
 }
 
 std::wstring PathResolver::StripPrefix(std::wstring p) {
@@ -110,24 +198,14 @@ std::wstring PathResolver::CollapseDots(const std::wstring& p) {
 }
 
 std::wstring PathResolver::GetLongPathBestEffort(const std::wstring& p) {
-    wchar_t buf[32768]{};
-    DWORD n = GetLongPathNameW(p.c_str(), buf, static_cast<DWORD>(std::size(buf)));
-    if (n > 0 && n < std::size(buf)) return std::wstring(buf, n);
-    return p;
+    std::wstring out = CallLongPathName(p);
+    return out.empty() ? p : out;
 }
 
 std::wstring PathResolver::DeviceToDos(const std::wstring& devicePath) {
     std::lock_guard<std::mutex> lk(g_mapMutex);
-    if (!g_inited) { g_inited = true; BuildMapLocked(); }
-
-    for (const auto& [dev, letter] : g_map.entries) {
-        if (IStartsWith(devicePath, dev)) {
-            std::wstring tail = devicePath.substr(dev.size());
-            if (!tail.empty() && tail[0] != L'\\') continue;
-            return letter + tail;
-        }
-    }
-    return {};
+    EnsureMapFreshLocked();
+    return DeviceToDosWithMap(g_map.entries, devicePath);
 }
 
 std::wstring PathResolver::DosToDevice(const std::wstring& dosPath) {
@@ -140,10 +218,8 @@ std::wstring PathResolver::DosToDevice(const std::wstring& dosPath) {
 
 std::wstring PathResolver::ExpandShortNames(const std::wstring& path) {
     if (path.empty() || path.find(L'~') == std::wstring::npos) return path;
-    wchar_t buf[32768]{};
-    const DWORD n = GetLongPathNameW(path.c_str(), buf, static_cast<DWORD>(std::size(buf)));
-    if (n == 0 || n >= std::size(buf)) return path;
-    return std::wstring(buf, n);
+    std::wstring out = CallLongPathName(path);
+    return out.empty() ? path : out;
 }
 
 std::wstring PathResolver::Normalize(const std::wstring& rawIn) {
@@ -161,9 +237,8 @@ std::wstring PathResolver::Normalize(const std::wstring& rawIn) {
     }
 
     // GetFullPathName 负责折叠 . / ..，相对路径也一并基于当前目录解析
-    wchar_t buf[32768]{};
-    DWORD n = GetFullPathNameW(p.c_str(), static_cast<DWORD>(std::size(buf)), buf, nullptr);
-    if (n > 0 && n < std::size(buf)) p.assign(buf, n);
+    std::wstring full = CallFullPathName(p);
+    if (!full.empty()) p = std::move(full);
     else p = CollapseDots(p);
 
     p = CollapseDots(p);
@@ -188,9 +263,8 @@ std::wstring PathResolver::NormalizeKeepSpelling(const std::wstring& rawIn) {
         if (!dos.empty()) p = dos;
     }
 
-    wchar_t buf[32768]{};
-    const DWORD n = GetFullPathNameW(p.c_str(), static_cast<DWORD>(std::size(buf)), buf, nullptr);
-    if (n > 0 && n < std::size(buf)) p.assign(buf, n);
+    std::wstring full = CallFullPathName(p);
+    if (!full.empty()) p = std::move(full);
     else p = CollapseDots(p);
 
     p = CollapseDots(p);
@@ -203,17 +277,12 @@ bool PathResolver::PathEqual(const std::wstring& a, const std::wstring& b) {
 
 std::wstring PathResolver::CanonicalFromHandle(HANDLE h) {
     if (!h || h == INVALID_HANDLE_VALUE) return {};
-    wchar_t buf[32768]{};
     // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS：解开 junction / 短名，返回 DOS 卷路径
-    DWORD n = GetFinalPathNameByHandleW(h, buf, static_cast<DWORD>(std::size(buf)),
-                                        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (n == 0) {
-        n = GetFinalPathNameByHandleW(h, buf, static_cast<DWORD>(std::size(buf)), 0);
-    }
-    if (n == 0 || n >= std::size(buf)) return {};
-    std::wstring p(buf, n);
-    p = StripPrefix(p);
-    return NormalizeSeparators(p);
+    std::wstring p = CallFinalPathName(h, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (p.empty()) p = CallFinalPathName(h, 0);
+    if (p.empty()) return {};
+    p = StripPrefix(std::move(p));
+    return NormalizeSeparators(std::move(p));
 }
 
 std::wstring PathResolver::CanonicalPath(const std::wstring& raw, bool* resolved) {
@@ -244,26 +313,52 @@ std::wstring PathResolver::CanonicalPath(const std::wstring& raw, bool* resolved
 
 namespace {
 
-// REPARSE_DATA_BUFFER 定义在 ntifs.h，SDK 的 winioctl.h 里没有；这里按官方布局自己声明。
+constexpr ULONG kSymlinkFlagRelative = 0x00000001;
+
+// REPARSE_DATA_BUFFER 定义在 ntifs.h，SDK 的 winioctl.h 里没有；这里按官方布局声明。
+// 注意：SymbolicLinkReparseBuffer 比 MountPointReparseBuffer 多一个 4 字节 Flags 字段！
 struct ReparseBuffer {
     ULONG  ReparseTag;
     USHORT ReparseDataLength;
     USHORT Reserved;
-    struct {
-        USHORT SubstituteNameOffset;
-        USHORT SubstituteNameLength;
-        USHORT PrintNameOffset;
-        USHORT PrintNameLength;
-        WCHAR  PathBuffer[1];
-    } MountPoint;
+    union {
+        struct {
+            USHORT SubstituteNameOffset;
+            USHORT SubstituteNameLength;
+            USHORT PrintNameOffset;
+            USHORT PrintNameLength;
+            ULONG  Flags;
+            WCHAR  PathBuffer[1];
+        } SymbolicLink;
+        struct {
+            USHORT SubstituteNameOffset;
+            USHORT SubstituteNameLength;
+            USHORT PrintNameOffset;
+            USHORT PrintNameLength;
+            WCHAR  PathBuffer[1];
+        } MountPoint;
+    };
 };
 
 bool ReadReparseTarget(const std::wstring& path, std::wstring& outTarget) {
+    // 先用 GetFileAttributesW 快速过滤普通目录/文件，避免无谓的 CreateFileW + DeviceIoControl
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        return false;
+    }
+
     HANDLE h = CreateFileW(path.c_str(), FILE_READ_EA,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                            nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                        nullptr);
+    }
     if (h == INVALID_HANDLE_VALUE) return false;
 
     std::vector<BYTE> buf(MAXIMUM_REPARSE_DATA_BUFFER_SIZE + 16, 0);
@@ -271,21 +366,45 @@ bool ReadReparseTarget(const std::wstring& path, std::wstring& outTarget) {
     BOOL ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, nullptr, 0, buf.data(),
                               static_cast<DWORD>(buf.size()), &ret, nullptr);
     CloseHandle(h);
-    if (!ok || ret < 8) return false;
+    if (!ok || ret < 16) return false;
 
-    auto* hdr = reinterpret_cast<ReparseBuffer*>(buf.data());
-    if (hdr->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT &&
-        hdr->ReparseTag != IO_REPARSE_TAG_SYMLINK) {
+    auto* hdr = reinterpret_cast<const ReparseBuffer*>(buf.data());
+    const BYTE* base = nullptr;
+    USHORT off = 0;
+    USHORT len = 0;
+    bool relative = false;
+
+    if (hdr->ReparseTag == IO_REPARSE_TAG_SYMLINK) {
+        const size_t minHdr = offsetof(ReparseBuffer, SymbolicLink.PathBuffer);
+        if (ret < minHdr) return false;
+        base = reinterpret_cast<const BYTE*>(hdr->SymbolicLink.PathBuffer);
+        off  = hdr->SymbolicLink.SubstituteNameOffset;
+        len  = hdr->SymbolicLink.SubstituteNameLength;
+        relative = (hdr->SymbolicLink.Flags & kSymlinkFlagRelative) != 0;
+    } else if (hdr->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
+        const size_t minHdr = offsetof(ReparseBuffer, MountPoint.PathBuffer);
+        if (ret < minHdr) return false;
+        base = reinterpret_cast<const BYTE*>(hdr->MountPoint.PathBuffer);
+        off  = hdr->MountPoint.SubstituteNameOffset;
+        len  = hdr->MountPoint.SubstituteNameLength;
+    } else {
         return false;
     }
 
-    const USHORT off  = hdr->MountPoint.SubstituteNameOffset;
-    const USHORT len  = hdr->MountPoint.SubstituteNameLength;
-    if (len == 0) return false;
-    const wchar_t* p = reinterpret_cast<const wchar_t*>(
-        reinterpret_cast<const BYTE*>(hdr->MountPoint.PathBuffer) + off);
-    outTarget.assign(p, len / sizeof(wchar_t));
-    outTarget = PathResolver::Normalize(outTarget);
+    if (len == 0 || (off % sizeof(wchar_t)) != 0 || (len % sizeof(wchar_t)) != 0) return false;
+    const size_t baseOff = static_cast<size_t>(base - buf.data());
+    if (baseOff + static_cast<size_t>(off) + static_cast<size_t>(len) > ret) return false;
+
+    const wchar_t* p = reinterpret_cast<const wchar_t*>(base + off);
+    std::wstring rawTarget(p, len / sizeof(wchar_t));
+    if (relative) {
+        // 相对符号链接必须基于链接所在父目录展开，而不是进程当前工作目录
+        const size_t slash = path.find_last_of(L'\\');
+        if (slash != std::wstring::npos) {
+            rawTarget = path.substr(0, slash + 1) + rawTarget;
+        }
+    }
+    outTarget = PathResolver::Normalize(rawTarget);
     return !outTarget.empty();
 }
 
@@ -309,6 +428,9 @@ std::wstring PathResolver::ResolveReparseLoops(const std::wstring& path, int max
                 std::wstring target;
                 if (ReadReparseTarget(prefix, target)) {
                     std::wstring tail = current.substr(next);
+                    if (!target.empty() && target.back() == L'\\' && !tail.empty() && tail.front() == L'\\') {
+                        tail.erase(tail.begin());
+                    }
                     current = target + tail;
                     current = Normalize(current);
                     replaced = true;
@@ -350,15 +472,13 @@ std::vector<std::wstring> PathResolver::ComparisonKeys(const std::wstring& path)
         if (!dev.empty()) push(NormalizeSeparators(dev));
     };
 
-    pushDevice(norm);
+    pushDevice(canon);
+    if (_wcsicmp(norm.c_str(), canon.c_str()) != 0) pushDevice(norm);
     if (_wcsicmp(given.c_str(), norm.c_str()) != 0) pushDevice(given);
 
     // 全短名形式：对方可能整条路径都用短名打开
-    wchar_t shortBuf[32768]{};
-    const DWORD sn = GetShortPathNameW(norm.c_str(), shortBuf,
-                                       static_cast<DWORD>(std::size(shortBuf)));
-    if (sn > 0 && sn < std::size(shortBuf)) {
-        const std::wstring sp(shortBuf, sn);
+    const std::wstring sp = CallShortPathName(norm);
+    if (!sp.empty()) {
         push(sp);
         pushDevice(sp);
     }

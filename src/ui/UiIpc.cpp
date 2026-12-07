@@ -43,81 +43,104 @@ std::vector<std::wstring> DecodePaths(const std::string& payload) {
 std::wstring UiPipeName() { return PipeName(); }
 
 bool SendPathsToRunningInstance(const std::vector<std::wstring>& paths, DWORD timeoutMs) {
-    if (paths.empty()) return false;
     const std::wstring name = PipeName();
 
-    // 冷启动竞态（计划 R-27）：第二个实例被拉起时，第一个实例可能还在 XAML 初始化，
-    // 监听管道尚未 CreateNamedPipe，此时 WaitNamedPipeW 立刻返回 FALSE
-    // （ERROR_FILE_NOT_FOUND / ERROR_SEM_TIMEOUT），路径会被静默丢掉，
-    // 用户看到的现象是「窗口起来了，但列表是空的」。
-    // 这里改成「总预算内轮询重试」：预算用完才算失败。
+    // 冷启动竞态 + Explorer 多选并发拉起多实例竞态：
+    // WaitNamedPipeW 与 CreateFileW 必须同在总超时预算内重试，否则并发实例会在 CreateFileW
+    // 撞到 ERROR_PIPE_BUSY / ERROR_FILE_NOT_FOUND 并静默丢弃路径。
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    HANDLE h = INVALID_HANDLE_VALUE;
     for (;;) {
-        const DWORD remaining = deadline > GetTickCount64()
-                                    ? static_cast<DWORD>(deadline - GetTickCount64())
-                                    : 0;
-        if (WaitNamedPipeW(name.c_str(), remaining ? remaining : 1)) break;
+        h = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) break;
+
         const DWORD err = GetLastError();
-        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_SEM_TIMEOUT && err != ERROR_PIPE_BUSY) {
-            return false;  // 其它错误（权限等）重试也没用
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PIPE_BUSY && err != ERROR_SEM_TIMEOUT) {
+            return false;  // 权限等不可恢复错误直接返回
         }
-        if (GetTickCount64() >= deadline) return false;
-        Sleep(40);
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) return false;
+        const DWORD remaining = static_cast<DWORD>(deadline - now);
+        if (err == ERROR_PIPE_BUSY) {
+            WaitNamedPipeW(name.c_str(), remaining > 200 ? 200 : remaining);
+        } else {
+            Sleep(remaining > 35 ? 35 : remaining);
+        }
     }
 
-    HANDLE h = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-
+    // 空 paths 时发 len=0 作为「激活已有窗口」的唤醒信号
     const std::string payload = EncodePaths(paths);
     const uint32_t len = static_cast<uint32_t>(payload.size());
     DWORD wrote = 0;
     bool ok = WriteFile(h, &len, sizeof(len), &wrote, nullptr) && wrote == sizeof(len);
-    if (ok) {
-        ok = WriteFile(h, payload.data(), len, &wrote, nullptr) && wrote == len;
+    if (ok && len > 0) {
+        size_t sent = 0;
+        while (sent < len) {
+            DWORD part = 0;
+            if (!WriteFile(h, payload.data() + sent, static_cast<DWORD>(len - sent), &part, nullptr) ||
+                part == 0) {
+                ok = false;
+                break;
+            }
+            sent += part;
+        }
     }
+    FlushFileBuffers(h);
     CloseHandle(h);
     return ok;
 }
 
 namespace {
 
+void DeliverPaths(HWND hwnd, const std::function<void(std::vector<std::wstring>)>& callback,
+                  std::vector<std::wstring> paths) {
+    if (callback) {
+        callback(std::move(paths));
+    } else if (hwnd) {
+        auto* heap = new std::vector<std::wstring>(std::move(paths));
+        if (!PostMessageW(hwnd, WM_APP_SHELL_PATHS, 0, reinterpret_cast<LPARAM>(heap))) {
+            delete heap;
+        }
+    }
+}
+
 void ListenerLoop(HWND hwnd, const std::function<void(std::vector<std::wstring>)>& callback) {
     const std::wstring name = PipeName();
+    // 复用同一服务端管道实例（Connect -> Read -> Disconnect 循环），消除每次重连间销毁管道的空窗期
+    HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_INBOUND,
+                                   PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS | PIPE_WAIT,
+                                   4, 64 * 1024, 64 * 1024, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        LogE(L"UI 管道创建失败：" + std::to_wstring(GetLastError()));
+        return;
+    }
+
     for (;;) {
-        HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_INBOUND,
-                                       PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                                       4, 64 * 1024, 64 * 1024, 0, nullptr);
-        if (pipe == INVALID_HANDLE_VALUE) {
-            LogE(L"UI 管道创建失败：" + std::to_wstring(GetLastError()));
-            return;
-        }
         if (ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) {
             uint32_t len = 0;
             DWORD got = 0;
-            if (ReadFile(pipe, &len, sizeof(len), &got, nullptr) && got == sizeof(len) &&
-                len > 0 && len < 1024 * 1024) {
-                std::string payload(len, '\0');
-                DWORD total = 0;
-                while (total < len) {
-                    DWORD part = 0;
-                    if (!ReadFile(pipe, payload.data() + total, len - total, &part, nullptr) || part == 0) break;
-                    total += part;
-                }
-                auto paths = DecodePaths(payload);
-                if (!paths.empty()) {
-                    if (callback) {
-                        callback(std::move(paths));
-                    } else if (hwnd) {
-                        auto* heap = new std::vector<std::wstring>(std::move(paths));
-                        if (!PostMessageW(hwnd, WM_APP_SHELL_PATHS, 0, reinterpret_cast<LPARAM>(heap))) {
-                            delete heap;
-                        }
+            if (ReadFile(pipe, &len, sizeof(len), &got, nullptr) && got == sizeof(len)) {
+                if (len == 0) {
+                    // 纯唤醒请求（无路径参数启动第二实例）
+                    DeliverPaths(hwnd, callback, {});
+                } else if (len < 1024 * 1024) {
+                    std::string payload(len, '\0');
+                    DWORD total = 0;
+                    while (total < len) {
+                        DWORD part = 0;
+                        if (!ReadFile(pipe, payload.data() + total, len - total, &part, nullptr) || part == 0) break;
+                        total += part;
+                    }
+                    if (total == len) {
+                        DeliverPaths(hwnd, callback, DecodePaths(payload));
                     }
                 }
             }
+            DisconnectNamedPipe(pipe);
+        } else {
+            // 极端错误：短暂退避后继续监听
+            Sleep(50);
         }
-        DisconnectNamedPipe(pipe);
-        CloseHandle(pipe);
     }
 }
 

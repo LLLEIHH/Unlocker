@@ -16,6 +16,7 @@
 constexpr ULONG kSystemExtendedHandleInformation = 64;
 constexpr ULONG kObjectNameInformation = 1;
 constexpr ULONG kSystemProcessInformation = 5;
+constexpr ULONG kProcessBreakOnTermination = 29;
 
 typedef struct _SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX_ {
     PVOID     Object;
@@ -36,16 +37,18 @@ typedef struct _SYSTEM_HANDLE_INFORMATION_EX_ {
 
 namespace nt {
 
-using PfnNtQuerySystemInformation = NTSTATUS(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
-using PfnNtQueryObject           = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
-using PfnNtSuspendProcess        = NTSTATUS(NTAPI*)(HANDLE);
-using PfnNtResumeProcess         = NTSTATUS(NTAPI*)(HANDLE);
+using PfnNtQuerySystemInformation  = NTSTATUS(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
+using PfnNtQueryObject             = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+using PfnNtQueryInformationProcess = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+using PfnNtSuspendProcess          = NTSTATUS(NTAPI*)(HANDLE);
+using PfnNtResumeProcess           = NTSTATUS(NTAPI*)(HANDLE);
 
 // 延迟解析 ntdll 导出，失败则相关能力整体降级（扫描会返回空而不是崩溃）。
 bool Init();
-PfnNtQuerySystemInformation QuerySystemInformation();
-PfnNtQueryObject            QueryObject();
-PfnNtSuspendProcess         SuspendProcess();
-PfnNtResumeProcess          ResumeProcess();
+PfnNtQuerySystemInformation  QuerySystemInformation();
+PfnNtQueryObject             QueryObject();
+PfnNtQueryInformationProcess QueryInformationProcess();
+PfnNtSuspendProcess          SuspendProcess();
+PfnNtResumeProcess           ResumeProcess();
 
 }  // namespace nt

@@ -5,6 +5,7 @@
 
 #include "common/ErrorMap.h"
 #include "common/Log.h"
+#include "common/NtApi.h"
 #include "common/StringUtil.h"
 #include "core/HandleScanner.h"
 #include "core/PathResolver.h"
@@ -17,6 +18,7 @@ namespace {
 const wchar_t* kHardDenyProc[] = {
     L"System", L"Registry", L"smss.exe", L"csrss.exe", L"wininit.exe",
     L"winlogon.exe", L"services.exe", L"lsass.exe", L"MsMpEng.exe",
+    L"fontdrvhost.exe",
 };
 
 // 二档：高危但常见，降为「需确认」。svchost 恰恰是文件删不掉最常见的元凶，
@@ -26,6 +28,24 @@ const wchar_t* kConfirmProc[] = { L"svchost.exe", L"explorer.exe" };
 std::wstring BaseName(const std::wstring& path) {
     const size_t pos = path.find_last_of(L'\\');
     return pos == std::wstring::npos ? path : path.substr(pos + 1);
+}
+
+std::wstring QueryImagePath(HANDLE h) {
+    if (!h) return {};
+    wchar_t stackBuf[512];
+    DWORD len = static_cast<DWORD>(std::size(stackBuf));
+    if (QueryFullProcessImageNameW(h, 0, stackBuf, &len)) {
+        return std::wstring(stackBuf, len);
+    }
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        std::wstring heap(32768, L'\0');
+        DWORD len2 = static_cast<DWORD>(heap.size());
+        if (QueryFullProcessImageNameW(h, 0, heap.data(), &len2)) {
+            heap.resize(len2);
+            return heap;
+        }
+    }
+    return {};
 }
 
 }  // namespace
@@ -60,16 +80,38 @@ bool LockBreaker::PosixDelete(const std::wstring& path, DWORD* err) {
 }
 
 bool LockBreaker::CloseRemoteHandle(DWORD pid, HANDLE hRemote) {
-    HANDLE hProc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
-    if (!hProc) return false;
+    if (pid == 0 || pid == 4 || pid == GetCurrentProcessId()) return false;
+    HANDLE hProc = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        hProc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
+        if (!hProc) return false;
+    } else {
+        // 防护关键系统进程：强关 csrss / lsass / services / BreakOnTermination 进程句柄可能导致蓝屏
+        if (IsCriticalProcessHandle(hProc)) {
+            CloseHandle(hProc);
+            SetLastError(ERROR_ACCESS_DENIED);
+            return false;
+        }
+        const std::wstring img = QueryImagePath(hProc);
+        if (!img.empty()) {
+            if (IsHardDenyProcessName(BaseName(img)) ||
+                PolicyGuard::EvaluateProcess(img, pid).Denied()) {
+                CloseHandle(hProc);
+                SetLastError(ERROR_ACCESS_DENIED);
+                return false;
+            }
+        }
+    }
 
     HANDLE dup = nullptr;
     // 关键：DUPLICATE_CLOSE_SOURCE —— 复制成功的同时源句柄被关闭。
     // 只关自己这份副本是错的：那只是减少引用计数，源进程依然持有 FILE_OBJECT，文件照样锁着。
     BOOL ok = DuplicateHandle(hProc, hRemote, GetCurrentProcess(), &dup,
                               0, FALSE, DUPLICATE_CLOSE_SOURCE);
+    const DWORD e = ok ? ERROR_SUCCESS : GetLastError();
     if (ok && dup && dup != INVALID_HANDLE_VALUE) CloseHandle(dup);
     CloseHandle(hProc);
+    if (!ok) SetLastError(e);
     return ok != FALSE;
 }
 
@@ -86,6 +128,12 @@ int LockBreaker::CloseHandlesForPath(const std::wstring& path, int rounds,
 
         int closedThisRound = 0;
         for (const auto& o : owners) {
+            if (o.proc.pid == 0 || o.proc.pid == 4 || IsHardDenyProcessName(o.proc.name) ||
+                (!o.proc.fullPath.empty() && PolicyGuard::EvaluateProcess(o.proc.fullPath, o.proc.pid).Denied())) {
+                LogW(L"跳过受保护系统进程的句柄关闭：" + o.proc.name + L" (PID " + std::to_wstring(o.proc.pid) + L")");
+                if (lastError && *lastError == ERROR_SUCCESS) *lastError = ERROR_ACCESS_DENIED;
+                continue;
+            }
             if (CloseRemoteHandle(o.proc.pid, o.handleValue)) {
                 ++closedThisRound;
                 ++closed;
@@ -114,18 +162,35 @@ bool LockBreaker::IsConfirmProcessName(const std::wstring& name) {
     return false;
 }
 
+bool LockBreaker::IsCriticalProcessHandle(HANDLE hProc) {
+    if (!hProc) return false;
+    auto fn = nt::QueryInformationProcess();
+    if (!fn) return false;
+    ULONG isCritical = 0;
+    ULONG ret = 0;
+    NTSTATUS st = fn(hProc, kProcessBreakOnTermination, &isCritical, sizeof(isCritical), &ret);
+    return NT_SUCCESS(st) && isCritical != 0;
+}
+
+std::wstring LockBreaker::ProcessBaseName(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return {};
+    const std::wstring path = QueryImagePath(h);
+    CloseHandle(h);
+    return path.empty() ? std::wstring() : BaseName(path);
+}
+
 std::vector<std::wstring> LockBreaker::DescribeProcesses(const std::vector<DWORD>& pids) {
     std::vector<std::wstring> out;
+    std::set<DWORD> seen;
     for (DWORD pid : pids) {
+        if (!seen.insert(pid).second) continue;
         HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if (!h) {
             out.push_back(L"PID " + std::to_wstring(pid) + L"（无法读取进程信息）");
             continue;
         }
-        wchar_t buf[32768]{};
-        DWORD len = static_cast<DWORD>(std::size(buf));
-        std::wstring path;
-        if (QueryFullProcessImageNameW(h, 0, buf, &len)) path.assign(buf, len);
+        const std::wstring path = QueryImagePath(h);
         CloseHandle(h);
         out.push_back((path.empty() ? std::wstring(L"[未知进程]") : BaseName(path)) +
                       L" (PID " + std::to_wstring(pid) + L")");
@@ -134,31 +199,56 @@ std::vector<std::wstring> LockBreaker::DescribeProcesses(const std::vector<DWORD
 }
 
 bool LockBreaker::KillProcess(DWORD pid, bool confirmed, std::wstring* message) {
+    if (pid == 0 || pid == 4) {
+        if (message) *message = L"不能结束内核系统进程。";
+        return false;
+    }
     if (pid == GetCurrentProcessId()) {
         if (message) *message = L"不能结束本程序自身。";
         return false;
     }
 
-    // 先拿完整映像路径再过黑名单：进程名随手就能改，不能只看名字
-    std::wstring fullPath;
-    HANDLE probe = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (probe) {
-        wchar_t buf[32768]{};
-        DWORD len = static_cast<DWORD>(std::size(buf));
-        if (QueryFullProcessImageNameW(probe, 0, buf, &len)) fullPath.assign(buf, len);
+    // 一次打开同一句柄用于「身份校验 + 关键进程检查 + 终止」，消除两次 OpenProcess 间的 PID 复用竞态
+    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                           FALSE, pid);
+    if (!h) {
+        const DWORD openErr = GetLastError();
+        HANDLE probe = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!probe) {
+            if (message) *message = L"该进程受系统保护（无法读取映像路径），拒绝结束它。";
+            return false;
+        }
+        const std::wstring name = BaseName(QueryImagePath(probe));
         CloseHandle(probe);
+        if (message) {
+            *message = (name.empty() ? L"无法打开进程" : (name + L" 无法打开")) +
+                       L"（" + ErrorWithCode(openErr) + L"）";
+        }
+        return false;
     }
 
+    const std::wstring fullPath = QueryImagePath(h);
     if (fullPath.empty()) {
-        // PPL / 受保护进程：OpenProcess 直接失败时视为 Deny，不要重试
+        CloseHandle(h);
+        if (message) *message = L"该进程受系统保护（无法读取映像路径），拒绝结束它。";
+        return false;
+    }
+
+    // 关键进程标记（ProcessBreakOnTermination）：例如承载 DcomLaunch/RpcSs 的 svchost，杀掉必蓝屏
+    if (IsCriticalProcessHandle(h)) {
+        const std::wstring name = BaseName(fullPath);
+        CloseHandle(h);
         if (message) {
-            *message = L"该进程受系统保护（无法读取映像路径），拒绝结束它。";
+            *message = name + L" (PID " + std::to_wstring(pid) +
+                       L") 已被系统标记为关键进程，结束它会立即导致系统蓝屏。此规则为内置保护，无法关闭。";
         }
+        LogAudit(L"DENY", L"CRITICAL-PROC", fullPath, fullPath, L"KillProcess", L"core");
         return false;
     }
 
     PolicyResult policy = PolicyGuard::EvaluateProcess(fullPath, pid);
     if (policy.Denied()) {
+        CloseHandle(h);
         if (message) *message = PolicyGuard::ThreePartMessage(policy);
         LogAudit(L"DENY", PolicyGuard::RuleName(policy.ruleId), fullPath, policy.canonical,
                  L"KillProcess", L"worker");
@@ -167,6 +257,7 @@ bool LockBreaker::KillProcess(DWORD pid, bool confirmed, std::wstring* message) 
 
     const std::wstring name = BaseName(fullPath);
     if (IsHardDenyProcessName(name)) {
+        CloseHandle(h);
         if (message) {
             *message = name + L" 属于系统关键进程，结束它会导致系统蓝屏或立即重启。此规则为内置保护，无法关闭。";
         }
@@ -174,18 +265,13 @@ bool LockBreaker::KillProcess(DWORD pid, bool confirmed, std::wstring* message) 
     }
 
     if (IsConfirmProcessName(name) && !confirmed) {
+        CloseHandle(h);
         if (message) {
             *message = name + L" 承载系统服务或桌面外壳，结束它会连带停掉同组服务。请确认后重试。";
         }
         return false;
     }
 
-    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                           FALSE, pid);
-    if (!h) {
-        if (message) *message = L"无法打开进程（" + ErrorWithCode(GetLastError()) + L"）";
-        return false;
-    }
     const BOOL ok = TerminateProcess(h, 1);
     const DWORD e = ok ? ERROR_SUCCESS : GetLastError();
     if (ok) WaitForSingleObject(h, 3000);

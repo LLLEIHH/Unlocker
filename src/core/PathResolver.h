@@ -34,6 +34,12 @@ public:
     static std::wstring DeviceToDos(const std::wstring& devicePath);
     static std::wstring DosToDevice(const std::wstring& dosPath);
 
+    // 获取设备前缀 -> 盘符映射快照（热插拔卷变化时自动刷新；供扫描器多工作线程无锁查表）
+    using DeviceMapEntries = std::vector<std::pair<std::wstring, std::wstring>>;
+    static DeviceMapEntries DeviceMapSnapshot();
+    static std::wstring DeviceToDosWithMap(const DeviceMapEntries& map, const std::wstring& devicePath);
+    static void RefreshDeviceMap();
+
     // 把 8.3 短名展开成长名。纯字符串 API（GetLongPathName），不打开目标，
     // 所以锁着的文件也能用；展开失败时原样返回。
     static std::wstring ExpandShortNames(const std::wstring& path);

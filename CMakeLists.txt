@@ -76,6 +76,15 @@ target_link_libraries(unlocker_core PUBLIC
 # 规则表 CRC 由构建期从 Blacklist.def 生成，用于 fail-closed 自检（4.6.6）
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
+    # 若前一次无 Python 配置写过占位文件（UNLOCKER_RULES_CRC_VALID 0），
+    # 它的时间戳比 Blacklist.def 更新，会导致 MSBuild 跳过自定义命令；发现占位文件时立即删除重生成。
+    if(EXISTS ${CMAKE_CURRENT_BINARY_DIR}/generated/BlacklistCrc.h)
+        file(READ ${CMAKE_CURRENT_BINARY_DIR}/generated/BlacklistCrc.h _crc_content)
+        string(FIND "${_crc_content}" "UNLOCKER_RULES_CRC_VALID 0" _crc_placeholder)
+        if(NOT _crc_placeholder EQUAL -1)
+            file(REMOVE ${CMAKE_CURRENT_BINARY_DIR}/generated/BlacklistCrc.h)
+        endif()
+    endif()
     add_custom_command(
         OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/BlacklistCrc.h
         COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/generated
@@ -122,11 +131,6 @@ if(UNLOCKER_BUILD_APP)
         OUTPUT_NAME "Unlocker"
         VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     )
-
-    add_library(UnlockerShell SHARED src/shell/ContextMenu.cpp src/shell/ContextMenu.def)
-    target_link_libraries(UnlockerShell PRIVATE shell32 shlwapi ole32 advapi32 user32 unlocker_core)
-    target_compile_definitions(UnlockerShell PRIVATE UNLOCKER_SHELL_DLL)
-    set_target_properties(UnlockerShell PROPERTIES OUTPUT_NAME "UnlockerShell")
 endif()
 
 # ---------------------------------------------------------------- 造锁工具
@@ -147,6 +151,7 @@ set_target_properties(subtree_tests PROPERTIES OUTPUT_NAME "subtree_tests")
 if(UNLOCKER_BUILD_APP)
     add_executable(ipc_tests tests/ipc_tests.cpp)
     target_link_libraries(ipc_tests PRIVATE unlocker_core)
+    add_dependencies(ipc_tests MakeLock)
     set_target_properties(ipc_tests PROPERTIES OUTPUT_NAME "ipc_tests")
     add_test(NAME ipc_tests COMMAND ipc_tests)
 endif()
@@ -156,5 +161,5 @@ add_test(NAME policy_tests COMMAND policy_tests)
 add_test(NAME subtree_tests COMMAND subtree_tests)
 
 if(UNLOCKER_BUILD_APP)
-    install(TARGETS Unlocker MakeLock UnlockerShell RUNTIME DESTINATION .)
+    install(TARGETS Unlocker MakeLock RUNTIME DESTINATION .)
 endif()

@@ -167,6 +167,7 @@ bool FontExists(const wchar_t* face) {
     lf.lfCharSet = DEFAULT_CHARSET;
     wcscpy_s(lf.lfFaceName, face);
     HDC dc = GetDC(nullptr);
+    if (!dc) return false;
     bool found = false;
     EnumFontFamiliesExW(dc, &lf, FirstFontProc, reinterpret_cast<LPARAM>(&found), 0);
     ReleaseDC(nullptr, dc);
@@ -174,10 +175,14 @@ bool FontExists(const wchar_t* face) {
 }
 
 const wchar_t* IconFontFace() {
-    // Win11 22000+ 有 Segoe Fluent Icons，Win10 退到 Segoe MDL2 Assets（码位兼容）
-    if (FontExists(L"Segoe Fluent Icons")) return L"Segoe Fluent Icons";
-    if (FontExists(L"Segoe MDL2 Assets")) return L"Segoe MDL2 Assets";
-    return L"Segoe UI";
+    // 字体存在性进程期稳定，缓存一次避免每次切主题/DPI 重扫系统字体表
+    static const wchar_t* cached = []() -> const wchar_t* {
+        // Win11 22000+ 有 Segoe Fluent Icons，Win10 退到 Segoe MDL2 Assets（码位兼容）
+        if (FontExists(L"Segoe Fluent Icons")) return L"Segoe Fluent Icons";
+        if (FontExists(L"Segoe MDL2 Assets")) return L"Segoe MDL2 Assets";
+        return L"Segoe UI";
+    }();
+    return cached;
 }
 
 HFONT MakeFont(const LOGFONTW& base, int px, LONG weight, const wchar_t* face) {
@@ -318,6 +323,10 @@ Gdiplus::Color ToGdi(COLORREF c) {
 }
 
 void RoundPath(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, float radius) {
+    if (r.Width <= 0.0f || r.Height <= 0.0f) return;
+    // 窄矩形（如 3px 竖条）下夹紧半径，防止 AddArc 交错生成畸变路径
+    const float maxR = std::min(r.Width, r.Height) * 0.5f;
+    if (radius > maxR) radius = maxR;
     if (radius <= 0.0f) {
         path.AddRectangle(r);
         return;
@@ -397,6 +406,7 @@ void Refresh(HWND hwnd) {
     BuildPalette();
     for (auto& kv : s.solidBrushes) DeleteObject(kv.second);
     s.solidBrushes.clear();
+    if (s.flushMenuThemes) s.flushMenuThemes();
     ApplyWindowFrame(hwnd);
 }
 

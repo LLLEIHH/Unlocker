@@ -47,6 +47,11 @@ public:
     // 单路径裁决：路径规则 + FILE_ID + 显式 Allow 优先级 + 真身缺失收紧
     static PolicyResult Evaluate(const std::wstring& rawPath);
 
+    // 目标路径裁决（供 Rename / Move / Copy 的 dest 使用）：
+    // 若目标已存在则等同 Evaluate；若尚未创建，则沿最近存在的父目录解开重解析点/短名后再匹配规则，
+    // 既能拦住指向受保护目录的 junction/symlink，又不会因「新文件尚不存在」而误判为 Confirm。
+    static PolicyResult EvaluateDestination(const std::wstring& destPath);
+
     // 批量入口：COUNT 规则只在这里参与裁决
     static PolicyResult EvaluateBatch(const std::vector<std::wstring>& paths);
 

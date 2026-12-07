@@ -62,12 +62,21 @@ public:
     static bool Init(std::wstring* err);
     static bool Ready();
 
+    // 仅由提权 worker 调用：排除对应的 UI 父进程，避免常规启动时误跳过 explorer.exe / 终端进程
+    static void SetExcludedPid(DWORD pid);
+
     // 打开-枚举顺序不能反：先 Probe 再枚举，否则「只是被打开、其实能删」会被误报成锁定
     static bool Probe(const std::wstring& path, OccupancyState* state, DWORD* win32Error);
 
     static FileReport Scan(const std::wstring& path, const ScanOptions& opts,
                            const ProgressFn& progress = nullptr,
                            std::atomic<bool>* cancel = nullptr);
+
+    // 批量扫描：单次枚举系统句柄并一次遍历匹配全部目标，多文件扫描提速显著
+    static std::vector<FileReport> ScanBatch(const std::vector<std::wstring>& paths,
+                                             const ScanOptions& opts,
+                                             const ProgressFn& progress = nullptr,
+                                             std::atomic<bool>* cancel = nullptr);
 
     // 只取占用者（关句柄用），不做状态判定。
     // includeDescendants=true 时命中也算：「路径等于目标」或「路径以 目标\ 开头」，
@@ -76,6 +85,10 @@ public:
                                                std::vector<DWORD>* skippedPids,
                                                std::atomic<bool>* cancel = nullptr,
                                                bool includeDescendants = false);
+
+    // 查找将指定映像文件（EXE/DLL/SYS 等）映射到地址空间的全部进程 PID
+    static std::vector<DWORD> FindImageMappers(const std::wstring& canonical,
+                                               std::atomic<bool>* cancel = nullptr);
 
     static bool IsImageMappedBy(const std::wstring& canonical,
                                 const std::vector<DWORD>& pids);

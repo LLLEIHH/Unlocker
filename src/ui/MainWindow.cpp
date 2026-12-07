@@ -1,6 +1,7 @@
 #include "ui/MainWindow.h"
 
 #include <commctrl.h>
+#include <dbt.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -23,6 +25,7 @@
 #include "core/HandleScanner.h"
 #include "core/PathResolver.h"
 #include "core/PolicyGuard.h"
+#include "core/Privilege.h"
 #include "ipc/Json.h"
 #include "ipc/PipeClient.h"
 #include "ipc/Protocol.h"
@@ -137,6 +140,7 @@ struct ScanMsg {
     uint64_t id = 0;
     UiItem   item;
     bool     remove = false;
+    bool     updatePolicy = false;
 };
 
 struct StatusMsg {
@@ -197,10 +201,16 @@ struct App {
 
     std::unordered_map<HWND, bool> btnHot;
 
-    PipeClient  worker;
-    std::mutex  workerMutex;
-    std::thread opThread;
-    std::vector<std::thread> scanThreads;
+    struct ScanTask {
+        std::thread                        th;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+
+    PipeClient            worker;
+    std::mutex            workerMutex;
+    std::thread           opThread;
+    std::vector<ScanTask> scanThreads;
+    std::atomic<bool>     shuttingDown{false};
 };
 
 App g;
@@ -225,22 +235,48 @@ std::wstring DirName(const std::wstring& path) {
     return pos == std::wstring::npos ? std::wstring() : path.substr(0, pos);
 }
 
-UiItem* FindItem(uint64_t id) {
-    for (auto& it : g.items) if (it.id == id) return &it;
-    return nullptr;
+int FindItemIndex(uint64_t id) {
+    for (size_t i = 0; i < g.items.size(); ++i) {
+        if (g.items[i].id == id) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+template <typename T>
+void PostOwned(UINT msg, WPARAM wp, T* ptr) {
+    if (!ptr) return;
+    HWND target = g.hwnd;
+    if (g.shuttingDown.load(std::memory_order_acquire) || !target) {
+        delete ptr;
+        return;
+    }
+    if (!PostMessageW(target, msg, wp, reinterpret_cast<LPARAM>(ptr))) {
+        delete ptr;
+    }
+}
+
+void ReapScanThreads() {
+    auto it = g.scanThreads.begin();
+    while (it != g.scanThreads.end()) {
+        if (it->done && it->done->load(std::memory_order_acquire)) {
+            if (it->th.joinable()) it->th.join();
+            it = g.scanThreads.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void SetStatus(const std::wstring& text) {
     g.statusText = text;
     g.statusAccent = g.busy || text.find(L"运行中") != std::wstring::npos ||
+                     text.find(L"執行中") != std::wstring::npos ||
                      text.find(L"running") != std::wstring::npos;
     if (g.hwnd && !IsRectEmpty(&g.statusRc)) InvalidateRect(g.hwnd, &g.statusRc, FALSE);
 }
 
 void PostStatus(const std::wstring& text) {
-    if (!g.hwnd) return;
-    auto* msg = new StatusMsg{ text };
-    if (!PostMessageW(g.hwnd, WM_APP_STATUS, 0, reinterpret_cast<LPARAM>(msg))) delete msg;
+    PostOwned(WM_APP_STATUS, 0, new StatusMsg{ text });
 }
 
 std::wstring VerdictText(Verdict v) {
@@ -308,6 +344,20 @@ std::wstring ResolveShortcut(const std::wstring& lnkPath, bool* ok) {
 }
 
 // ---------------------------------------------------------------- 列表刷新
+// 局部刷新单行（不清空 ListView，保留用户选区与滚动位置，且避免 O(N^2) 重建）
+void UpdateFileRow(int idx) {
+    if (!g.listFiles || idx < 0 || static_cast<size_t>(idx) >= g.items.size()) return;
+    const UiItem& it = g.items[static_cast<size_t>(idx)];
+    const std::wstring sizeText = it.dir ? T(Str::EntryIsDir) : FormatSize(it.size);
+    const std::wstring ownerText = OwnersSummary(it);
+    const std::wstring stateText = StateText(it);
+    ListView_SetItemText(g.listFiles, idx, 0, const_cast<wchar_t*>(it.path.c_str()));
+    ListView_SetItemText(g.listFiles, idx, 1, const_cast<wchar_t*>(sizeText.c_str()));
+    ListView_SetItemText(g.listFiles, idx, 2, const_cast<wchar_t*>(ownerText.c_str()));
+    ListView_SetItemText(g.listFiles, idx, 3, const_cast<wchar_t*>(stateText.c_str()));
+    ListView_RedrawItems(g.listFiles, idx, idx);
+}
+
 void RefreshFileList() {
     if (!g.listFiles) return;
     SendMessageW(g.listFiles, WM_SETREDRAW, FALSE, 0);
@@ -405,14 +455,15 @@ void RefreshProcessList() {
         ++row;
     }
 
-    // 结论可能被「看不到的进程」影响时，末尾汇总一行；不能让用户误以为「没人占用」
-    int skipped = 0;
+    // 结论可能被「看不到的进程」影响时，末尾汇总一行；按 PID 去重避免多文件重复累加同一进程
+    std::set<DWORD> skippedSet;
     for (const UiItem* it : targets) {
         if (it->state == OccupancyState::Locked || it->state == OccupancyState::LockedByKernel ||
             it->state == OccupancyState::AccessDenied) {
-            skipped += static_cast<int>(it->skipped.size());
+            for (DWORD pid : it->skipped) skippedSet.insert(pid);
         }
     }
+    const int skipped = static_cast<int>(skippedSet.size());
     if (skipped > 0) {
         std::wstring text = Tf(Str::ProcSkippedMany, skipped);
         LVITEMW lv{};
@@ -436,9 +487,8 @@ void UpdateButtons() {
 }
 
 // ---------------------------------------------------------------- 扫描
-void PostScanItem(uint64_t id, const UiItem& item, bool remove) {
-    auto* msg = new ScanMsg{ id, item, remove };
-    if (!PostMessageW(g.hwnd, WM_APP_SCAN_ITEM, 0, reinterpret_cast<LPARAM>(msg))) delete msg;
+void PostScanItem(uint64_t id, const UiItem& item, bool remove, bool updatePolicy = false) {
+    PostOwned(WM_APP_SCAN_ITEM, 0, new ScanMsg{ id, item, remove, updatePolicy });
 }
 
 UiItem MakeUiItem(const std::wstring& path, const PolicyResult& pol) {
@@ -452,59 +502,103 @@ UiItem MakeUiItem(const std::wstring& path, const PolicyResult& pol) {
     return it;
 }
 
-void StartLocalScan(const std::vector<std::pair<uint64_t, std::wstring>>& targets) {
-    if (targets.empty()) return;
-    const bool elevated = g.elevated;
-    auto t = std::thread([targets, elevated] {
-        for (const auto& [id, path] : targets) {
-            FileReport rep = HandleScanner::Scan(path, ScanOptions{ elevated, true });
-
-            UiItem it;
-            it.id = id;
-            it.path = path;
-            it.canonical = rep.canonical;
-            it.state = rep.state;
-            it.error = rep.error;
-            it.size = rep.size;
-            it.dir = rep.directory;
-            it.scanned = true;
-            it.needElevation = rep.needElevation;
-            it.handles = rep.totalFileHandles;
-            it.skipped = rep.skippedPids;
-            for (const auto& ow : rep.owners) {
-                bool dup = false;
-                for (const auto& uo : it.owners) if (uo.pid == ow.proc.pid) { dup = true; break; }
-                if (dup) continue;
-                UiOwner uo;
-                uo.pid = ow.proc.pid;
-                uo.name = ow.proc.name;
-                uo.desc = ow.proc.description;
-                uo.fullPath = ow.proc.fullPath;
-                uo.handles = ow.proc.handleCount;
-                uo.prot = ow.proc.protectedProc;
-                uo.image = ow.isImageMapping;
-                uo.via = RelativeToCanonical(ow.viaPath, rep.canonical);
-                it.owners.push_back(std::move(uo));
-            }
-            PostScanItem(id, it, rep.state == OccupancyState::NotFound);
-        }
-        PostStatus(T(Str::StatusScanDone));
-    });
-    g.scanThreads.push_back(std::move(t));
+UiItem ReportToUiItem(uint64_t id, const FileReport& rep) {
+    UiItem it;
+    it.id = id;
+    it.path = rep.path;
+    it.canonical = rep.canonical;
+    it.state = rep.state;
+    it.error = rep.error;
+    it.size = rep.size;
+    it.dir = rep.directory;
+    it.scanned = true;
+    it.needElevation = rep.needElevation;
+    it.handles = rep.totalFileHandles;
+    it.skipped = rep.skippedPids;
+    for (const auto& ow : rep.owners) {
+        bool dup = false;
+        for (const auto& uo : it.owners) if (uo.pid == ow.proc.pid) { dup = true; break; }
+        if (dup) continue;
+        UiOwner uo;
+        uo.pid = ow.proc.pid;
+        uo.name = ow.proc.name;
+        uo.desc = ow.proc.description;
+        uo.fullPath = ow.proc.fullPath;
+        uo.handles = ow.proc.handleCount;
+        uo.prot = ow.proc.protectedProc;
+        uo.image = ow.isImageMapping;
+        uo.via = RelativeToCanonical(ow.viaPath, rep.canonical);
+        it.owners.push_back(std::move(uo));
+    }
+    return it;
 }
 
-// 深扫：一次请求 + 结果收集器（进度只用于状态栏）
+void StartLocalScan(const std::vector<std::pair<uint64_t, std::wstring>>& targets) {
+    if (targets.empty()) return;
+    ReapScanThreads();
+    const bool elevated = g.elevated;
+    auto doneFlag = std::make_shared<std::atomic<bool>>(false);
+    auto t = std::thread([targets, elevated, doneFlag] {
+        std::vector<std::wstring> rawPaths;
+        rawPaths.reserve(targets.size());
+        for (const auto& kv : targets) rawPaths.push_back(kv.second);
+
+        auto reports = HandleScanner::ScanBatch(rawPaths, ScanOptions{ elevated, true },
+                                                nullptr, &g.shuttingDown);
+        for (size_t i = 0; i < targets.size() && i < reports.size(); ++i) {
+            if (g.shuttingDown.load(std::memory_order_acquire)) break;
+            UiItem it = ReportToUiItem(targets[i].first, reports[i]);
+            PostScanItem(targets[i].first, it, reports[i].state == OccupancyState::NotFound);
+        }
+        PostStatus(T(Str::StatusScanDone));
+        doneFlag->store(true, std::memory_order_release);
+    });
+    g.scanThreads.push_back({ std::move(t), std::move(doneFlag) });
+}
+
+// 深扫：管理员 UI 直接本地扫描；普通 UI 走提权 worker
 void StartDeepScan(const std::vector<std::pair<uint64_t, std::wstring>>& targets) {
     if (targets.empty()) return;
-    PostStatus(T(Str::StatusDeepRequest));
+    ReapScanThreads();
+    const bool alreadyElevated = g.elevated;
+    PostStatus(alreadyElevated ? T(Str::StatusScanning) : T(Str::StatusDeepRequest));
 
-    auto t = std::thread([targets] {
+    auto doneFlag = std::make_shared<std::atomic<bool>>(false);
+    auto t = std::thread([targets, alreadyElevated, doneFlag] {
+        if (alreadyElevated) {
+            std::vector<std::wstring> rawPaths;
+            rawPaths.reserve(targets.size());
+            for (const auto& kv : targets) rawPaths.push_back(kv.second);
+            auto reports = HandleScanner::ScanBatch(
+                rawPaths, ScanOptions{ true, true },
+                [](const std::wstring&, int cur, int tot) {
+                    if (tot > 0) PostStatus(Tf(Str::StatusDeepProgress, cur, tot));
+                },
+                &g.shuttingDown);
+            for (size_t i = 0; i < targets.size() && i < reports.size(); ++i) {
+                if (g.shuttingDown.load(std::memory_order_acquire)) break;
+                UiItem it = ReportToUiItem(targets[i].first, reports[i]);
+                PolicyResult pol = PolicyGuard::Evaluate(targets[i].second);
+                it.verdict = pol.verdict;
+                it.rule = PolicyGuard::RuleName(pol.ruleId);
+                it.reason = pol.reason;
+                if (!pol.canonical.empty()) it.canonical = pol.canonical;
+                PostScanItem(it.id, it, it.state == OccupancyState::NotFound, true);
+            }
+            PostStatus(T(Str::StatusDeepDone));
+            if (g.hwnd && !g.shuttingDown.load(std::memory_order_acquire)) {
+                PostMessageW(g.hwnd, WM_APP_SCAN_DONE, 0, 0);
+            }
+            doneFlag->store(true, std::memory_order_release);
+            return;
+        }
+
         std::lock_guard<std::mutex> lk(g.workerMutex);
         std::wstring err;
         if (!g.worker.EnsureStarted(&err)) {
             PostStatus(err);
-            auto* done = new OpDone{ false, kExitNeedElevation, err, L"" };
-            PostMessageW(g.hwnd, WM_APP_OP_DONE, 2, reinterpret_cast<LPARAM>(done));
+            PostOwned(WM_APP_OP_DONE, 2, new OpDone{ false, kExitNeedElevation, err, L"" });
+            doneFlag->store(true, std::memory_order_release);
             return;
         }
 
@@ -517,7 +611,8 @@ void StartDeepScan(const std::vector<std::pair<uint64_t, std::wstring>>& targets
         bool got = false;
         const bool ok = g.worker.Request(req, [&](const json::Value& v) {
             if (v.GetString("evt") == "progress") {
-                PostStatus(Tf(Str::StatusDeepProgress, static_cast<int>(v.GetNumber("cur", 0)), static_cast<int>(v.GetNumber("total", 0))));
+                PostStatus(Tf(Str::StatusDeepProgress, static_cast<int>(v.GetNumber("cur", 0)),
+                              static_cast<int>(v.GetNumber("total", 0))));
                 return;
             }
             result = v;
@@ -526,8 +621,8 @@ void StartDeepScan(const std::vector<std::pair<uint64_t, std::wstring>>& targets
 
         if (!ok || !got) {
             PostStatus(err.empty() ? T(Str::StatusDeepFailed) : err);
-            auto* done = new OpDone{ false, kExitUnlockFailed, err, L"" };
-            PostMessageW(g.hwnd, WM_APP_OP_DONE, 2, reinterpret_cast<LPARAM>(done));
+            PostOwned(WM_APP_OP_DONE, 2, new OpDone{ false, kExitUnlockFailed, err, L"" });
+            doneFlag->store(true, std::memory_order_release);
             return;
         }
 
@@ -544,7 +639,7 @@ void StartDeepScan(const std::vector<std::pair<uint64_t, std::wstring>>& targets
                 it.error = static_cast<DWORD>(o.GetNumber("error", 0));
                 it.needElevation = o.GetBool("needElevation");
                 it.handles = static_cast<int>(o.GetNumber("handles", 0));
-                it.verdict = static_cast<Verdict>(o.GetNumber("verdict", 0));
+                it.verdict = static_cast<Verdict>(static_cast<int>(o.GetNumber("verdict", 0)));
                 it.rule = Utf8ToUtf16(o.GetString("rule"));
                 it.reason = Utf8ToUtf16(o.GetString("reason"));
                 it.scanned = true;
@@ -574,13 +669,24 @@ void StartDeepScan(const std::vector<std::pair<uint64_t, std::wstring>>& targets
                         it.owners.push_back(std::move(uo));
                     }
                 }
-                PostScanItem(it.id, it, false);
+                const json::Value* skipped = o.Find("skippedPids");
+                if (skipped && skipped->type == json::Value::Type::Array) {
+                    for (const auto& sp : skipped->arr) {
+                        if (sp.type == json::Value::Type::Number) {
+                            it.skipped.push_back(static_cast<DWORD>(sp.num));
+                        }
+                    }
+                }
+                PostScanItem(it.id, it, it.state == OccupancyState::NotFound, true);
             }
         }
         PostStatus(T(Str::StatusDeepDone));
-        PostMessageW(g.hwnd, WM_APP_SCAN_DONE, 0, 0);
+        if (g.hwnd && !g.shuttingDown.load(std::memory_order_acquire)) {
+            PostMessageW(g.hwnd, WM_APP_SCAN_DONE, 0, 0);
+        }
+        doneFlag->store(true, std::memory_order_release);
     });
-    g.scanThreads.push_back(std::move(t));
+    g.scanThreads.push_back({ std::move(t), std::move(doneFlag) });
 }
 
 // ---------------------------------------------------------------- 加入列表
@@ -595,29 +701,37 @@ void AddPaths(const std::vector<std::wstring>& raw) {
     std::vector<std::pair<uint64_t, std::wstring>> toScan;
     int rejected = 0;
 
+    auto isRejectedPath = [](const std::wstring& p) -> bool {
+        if (IsUncPath(p) && !IStartsWith(p, L"\\\\?\\")) {
+            LogW(L"拒绝 UNC 路径：" + p);
+            return true;
+        }
+        const std::wstring lower = ToLower(p);
+        if (lower.find(L"\\$recycle.bin\\") != std::wstring::npos ||
+            IEndsWith(lower, L"\\$recycle.bin")) {
+            LogW(L"拒绝回收站项目：" + p);
+            return true;
+        }
+        return false;
+    };
+
     for (const auto& rawPath : raw) {
         std::wstring path = Trim(rawPath);
         if (path.empty()) continue;
 
-        if (IsUncPath(path) && !IStartsWith(path, L"\\\\?\\")) {
+        if (isRejectedPath(path)) {
             ++rejected;
-            LogW(L"拒绝 UNC 路径：" + path);
-            continue;
-        }
-        if (path.find(L"\\$Recycle.Bin\\") != std::wstring::npos) {
-            ++rejected;
-            LogW(L"拒绝回收站项目：" + path);
             continue;
         }
 
         if (IEndsWith(path, L".lnk")) {
             bool ok = false;
             const std::wstring target = ResolveShortcut(path, &ok);
-            if (!ok) {
+            if (!ok || isRejectedPath(target)) {
                 ++rejected;
                 continue;
             }
-            path = target;   // 解析出的目标仍然要过黑名单（防快捷方式指向 ntoskrnl）
+            path = target;   // 解析出的目标仍然要复检 UNC/回收站与黑名单
         }
 
         bool resolved = false;
@@ -703,44 +817,73 @@ void ApplyOpResult(const OpDone& done) {
         text += L"\n\n";
         text += done.detail;
     }
-    MessageBoxW(g.hwnd, text.c_str(), done.ok ? L"Unlocker" : L"Unlocker · Not completed",
+    MessageBoxW(g.hwnd, text.c_str(), done.ok ? L"Unlocker" : T(Str::DlgTitlePartial),
                 (done.ok ? MB_ICONINFORMATION : MB_ICONWARNING) | MB_OK);
 
     RescanAll();
 }
 
-void StartOp(IpcOp op, const std::wstring& arg) {
-    if (g.busy) return;
-
-    auto targets = SelectedItems();
-    std::vector<std::wstring> paths;
-    int denied = 0;
-    for (auto* it : targets) {
-        if (!it) continue;
-        if (it->verdict == Verdict::Deny) { ++denied; continue; }
-        if (it->state == OccupancyState::NotFound) continue;
-        paths.push_back(it->path);
-    }
-    if (paths.empty()) {
-        MessageBoxW(g.hwnd,
-                    denied ? T(Str::DlgNoTargetsDenied)
-                           : T(Str::DlgNoTargets),
-                    L"Unlocker", MB_ICONINFORMATION | MB_OK);
-        return;
-    }
+void StartOpForPaths(IpcOp op, const std::wstring& arg, const std::vector<std::wstring>& paths) {
+    if (g.busy || paths.empty()) return;
 
     g.busy = true;
     UpdateButtons();
     const bool force = g.forceOn;
-    SetStatus(T(Str::StatusOpRequest));
+    const bool alreadyElevated = g.elevated;
+    SetStatus(alreadyElevated ? T(Str::StatusOpRunning) : T(Str::StatusOpRequest));
 
     if (g.opThread.joinable()) g.opThread.join();
-    g.opThread = std::thread([op, arg, paths, force] {
+    g.opThread = std::thread([op, arg, paths, force, alreadyElevated] {
+        if (alreadyElevated) {
+            ApplyOptions opts;
+            opts.force       = force;
+            opts.allowReboot = (op == IpcOp::Reboot);
+            opts.quiet       = false;
+            opts.elevated    = true;
+            opts.caller      = L"GUI";
+
+            ConfirmFn confirm = [](const ConfirmRequest& cr) -> bool {
+                std::wstring text = L"此操作需要管理员权限的再次确认。\r\n\r\n命中规则：" +
+                                    cr.rule + L"\r\n原因：" + cr.reason + L"\r\n\r\n将影响 " +
+                                    std::to_wstring(cr.paths.size()) + L" 个对象。确认继续吗？";
+                return MessageBoxW(nullptr, text.c_str(), L"Unlocker · 需要确认",
+                                   MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_DEFBUTTON2) == IDYES;
+            };
+
+            BatchResult batch;
+            switch (op) {
+                case IpcOp::Unlock: batch = FileOps::Unlock(paths, opts, confirm); break;
+                case IpcOp::Delete:
+                case IpcOp::Reboot: batch = FileOps::Delete(paths, opts, confirm); break;
+                case IpcOp::Rename: batch = FileOps::Rename(paths.front(), arg, opts, confirm); break;
+                case IpcOp::Move:   batch = FileOps::Move(paths, arg, opts, confirm); break;
+                case IpcOp::Copy:   batch = FileOps::Copy(paths, arg, opts, confirm); break;
+                default:            break;
+            }
+
+            auto* done = new OpDone{};
+            done->ok = (batch.failCount == 0 && batch.skipCount == 0);
+            done->exitCode = done->ok ? (batch.anyReboot ? kExitRebootRequired : kExitOk) : kExitUnlockFailed;
+            done->summary = Tf(Str::OpSummary, batch.okCount, batch.failCount, batch.skipCount);
+            if (batch.anyReboot) done->summary += T(Str::OpRebootNote);
+
+            std::wstring detail;
+            for (const auto& it : batch.items) {
+                if (it.ok && !it.skipped) continue;
+                if (detail.size() > 4000) break;
+                detail += (it.skipped ? T(Str::OpDetailSkipped) : T(Str::OpDetailFailed)) + it.path + L"\n";
+                if (!it.rule.empty()) detail += T(Str::OpDetailRule) + it.rule + L"\n";
+                if (!it.message.empty()) detail += L"    " + it.message + L"\n";
+            }
+            done->detail = std::move(detail);
+            PostOwned(WM_APP_OP_DONE, 1, done);
+            return;
+        }
+
         std::lock_guard<std::mutex> lk(g.workerMutex);
         std::wstring err;
         if (!g.worker.EnsureStarted(&err)) {
-            auto* done = new OpDone{ false, kExitNeedElevation, err, L"" };
-            PostMessageW(g.hwnd, WM_APP_OP_DONE, 1, reinterpret_cast<LPARAM>(done));
+            PostOwned(WM_APP_OP_DONE, 1, new OpDone{ false, kExitNeedElevation, err, L"" });
             return;
         }
 
@@ -753,18 +896,21 @@ void StartOp(IpcOp op, const std::wstring& arg) {
 
         json::Value result;
         bool got = false;
-        const bool ok = g.worker.Request(req, [](const json::Value& v) {
+        const bool ok = g.worker.Request(req, [&](const json::Value& v) {
             if (v.GetString("evt") == "progress") {
-                PostStatus(Tf(Str::StatusOpProgress, static_cast<int>(v.GetNumber("cur", 0)), static_cast<int>(v.GetNumber("total", 0))));
+                const int cur = static_cast<int>(v.GetNumber("cur", 0));
+                const int tot = static_cast<int>(v.GetNumber("total", 0));
+                if (tot > 0) PostStatus(Tf(Str::StatusOpProgress, cur, tot));
+                else PostStatus(T(Str::StatusOpRunning));
                 return;
             }
+            result = v;
+            got = true;
             PostStatus(T(Str::StatusOpRunning));
         }, &err, 300000);
 
         if (!ok || !got) {
-            (void)result;
-            auto* done = new OpDone{ false, kExitUnlockFailed, err, L"" };
-            PostMessageW(g.hwnd, WM_APP_OP_DONE, 1, reinterpret_cast<LPARAM>(done));
+            PostOwned(WM_APP_OP_DONE, 1, new OpDone{ false, kExitUnlockFailed, err, L"" });
             return;
         }
 
@@ -772,7 +918,10 @@ void StartOp(IpcOp op, const std::wstring& arg) {
         done->ok = result.GetBool("ok", false);
         done->exitCode = static_cast<int>(result.GetNumber("code", 0));
 
-        std::wstring summary = Tf(Str::OpSummary, static_cast<int>(result.GetNumber("okCount", 0)), static_cast<int>(result.GetNumber("failCount", 0)), static_cast<int>(result.GetNumber("skipCount", 0)));
+        std::wstring summary = Tf(Str::OpSummary,
+                                  static_cast<int>(result.GetNumber("okCount", 0)),
+                                  static_cast<int>(result.GetNumber("failCount", 0)),
+                                  static_cast<int>(result.GetNumber("skipCount", 0)));
         if (result.GetBool("reboot", false)) {
             summary += T(Str::OpRebootNote);
         }
@@ -795,8 +944,31 @@ void StartOp(IpcOp op, const std::wstring& arg) {
             }
         }
         done->detail = detail;
-        PostMessageW(g.hwnd, WM_APP_OP_DONE, 1, reinterpret_cast<LPARAM>(done));
+        PostOwned(WM_APP_OP_DONE, 1, done);
     });
+}
+
+void StartOp(IpcOp op, const std::wstring& arg) {
+    if (g.busy) return;
+
+    auto targets = SelectedItems();
+    std::vector<std::wstring> paths;
+    int denied = 0;
+    for (auto* it : targets) {
+        if (!it) continue;
+        if (it->verdict == Verdict::Deny) { ++denied; continue; }
+        if (it->state == OccupancyState::NotFound) continue;
+        paths.push_back(it->path);
+    }
+    if (paths.empty()) {
+        MessageBoxW(g.hwnd,
+                    denied ? T(Str::DlgNoTargetsDenied)
+                           : T(Str::DlgNoTargets),
+                    L"Unlocker", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+
+    StartOpForPaths(op, arg, paths);
 }
 
 // ---------------------------------------------------------------- 尺寸计算
@@ -1250,11 +1422,13 @@ LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                                     UINT_PTR idSubclass, DWORD_PTR) {
     switch (msg) {
         case WM_KEYDOWN:
-            // 自绘按钮不实现对话框的默认按钮语义，这里把回车/ESC 转给父窗口，
-            // 首次询问框就能「回车=添加、ESC=暂不」，设置窗口也能用 ESC 关闭
-            if (wParam == VK_RETURN || wParam == VK_ESCAPE) {
-                PostMessageW(GetParent(hwnd), WM_COMMAND,
-                             MAKEWPARAM(wParam == VK_RETURN ? IDOK : IDCANCEL, 0),
+            // 回车激活当前聚焦按钮本身（兼容主窗口、设置窗和询问框）；ESC 转 IDCANCEL 关闭弹窗
+            if (wParam == VK_RETURN) {
+                SendMessageW(hwnd, BM_CLICK, 0, 0);
+                return 0;
+            }
+            if (wParam == VK_ESCAPE) {
+                PostMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDCANCEL, 0),
                              reinterpret_cast<LPARAM>(hwnd));
                 return 0;
             }
@@ -1479,6 +1653,7 @@ HWND  g_settingsCombo = nullptr;
 HWND  g_settingsLink = nullptr;
 HWND  g_settingsShell = nullptr;
 HICON g_settingsIcon = nullptr;
+bool  g_settingsShellInstalled = false;
 RECT  g_setAppLabelRc{};
 RECT  g_setAppComboRc{};
 RECT  g_setLabelRc{};
@@ -1638,7 +1813,9 @@ void ApplyThemeChange() {
 }
 
 void ApplySettingsLanguage() {
-    SetLang((Lang)SendMessageW(g_settingsCombo, CB_GETCURSEL, 0, 0));
+    const LRESULT selIdx = SendMessageW(g_settingsCombo, CB_GETCURSEL, 0, 0);
+    if (selIdx < 0 || selIdx >= static_cast<LRESULT>(Lang::Count)) return;
+    SetLang(static_cast<Lang>(selIdx));
     SaveLangPreference(GetLang());
     if (g.hwnd) ApplyLanguage(g.hwnd);
     if (g_settingsWnd) {
@@ -1656,6 +1833,7 @@ void ApplySettingsLanguage() {
         }
         // 菜单文字是安装时写进注册表的，语言变了要重写一次，否则右键里还是旧语言
         if (shell::IsInstalled()) shell::Install();
+        g_settingsShellInstalled = shell::IsInstalled();
         LayoutSettings(g_settingsWnd);
         InvalidateRect(g_settingsWnd, nullptr, TRUE);
     }
@@ -1704,6 +1882,7 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (g_settingsLink) SetWindowSubclass(g_settingsLink, ButtonSubclassProc, 1, 0);
 
             // 右键菜单开关：自绘复选框（和主窗口「强制模式」同一套画法）
+            g_settingsShellInstalled = shell::IsInstalled();
             g_settingsShell = CreateWindowExW(
                 0, L"BUTTON", T(Str::SettingsShellMenu),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 10, 10, hwnd,
@@ -1741,7 +1920,7 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 p.rc       = dis->rcItem;
                 p.checkbox = true;
                 p.flat     = true;   // 设置窗口是纯色背景，不要再套一层白卡片
-                p.checked  = shell::IsInstalled();
+                p.checked  = g_settingsShellInstalled;
                 p.disabled = (dis->itemState & ODS_DISABLED) != 0;
                 p.focused  = (dis->itemState & ODS_FOCUS) != 0 && !p.disabled;
                 wchar_t label[128]{};
@@ -1793,6 +1972,7 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     MessageBoxW(hwnd, T(Str::ShellInstallFailed), L"Unlocker",
                                 MB_ICONWARNING | MB_OK);
                 }
+                g_settingsShellInstalled = shell::IsInstalled();
                 shell::MarkPromptAnswered();   // 手动开关过，就别再弹首次询问
                 if (g_settingsShell) InvalidateRect(g_settingsShell, nullptr, TRUE);
                 return 0;
@@ -1806,8 +1986,10 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
         case WM_DESTROY:
             g_settingsWnd = nullptr;
+            g_settingsAppearance = nullptr;
             g_settingsCombo = nullptr;
             g_settingsLink = nullptr;
+            g_settingsShell = nullptr;
             if (g_settingsIcon) {
                 DestroyIcon(g_settingsIcon);
                 g_settingsIcon = nullptr;
@@ -1854,7 +2036,8 @@ void OpenSettings(HWND parent) {
     const int contentW = theme::Scale(kSettingsContentW);
     const int contentH = theme::Scale(kSettingsContentH);
     RECT frame{ 0, 0, contentW, contentH };
-    AdjustWindowRectEx(&frame, kSettingsStyle, FALSE, kSettingsExStyle);
+    AdjustWindowRectExForDpi(&frame, kSettingsStyle, FALSE, kSettingsExStyle,
+                             static_cast<UINT>(theme::Dpi()));
     const int w = frame.right - frame.left;
     const int h = frame.bottom - frame.top;
     RECT pr{};
@@ -2045,7 +2228,8 @@ void ShowShellMenuPrompt(HWND parent) {
     const int contentW = theme::Scale(kPromptContentW);
     const int contentH = theme::Scale(kPromptContentH);
     RECT frame{ 0, 0, contentW, contentH };
-    AdjustWindowRectEx(&frame, kPromptStyle, FALSE, kPromptExStyle);
+    AdjustWindowRectExForDpi(&frame, kPromptStyle, FALSE, kPromptExStyle,
+                             static_cast<UINT>(theme::Dpi()));
     const int w = frame.right - frame.left;
     const int h = frame.bottom - frame.top;
     RECT pr{};
@@ -2191,6 +2375,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (hit != HTCLIENT) return hit;   // 边框仍由系统处理缩放
             POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             ScreenToClient(hwnd, &pt);
+            // 无边框自绘标题栏保留顶部 5px 缩放边
+            if (!IsZoomed(hwnd) && pt.y >= 0 && pt.y < theme::Scale(5)) {
+                return HTTOP;
+            }
             if (pt.y >= 0 && pt.y < theme::Scale(32) && pt.x >= 0 && pt.x < g.titleRc.right) {
                 return HTCAPTION;   // 拖拽 / 双击最大化 / 右键系统菜单都靠它
             }
@@ -2216,7 +2404,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_SIZE:
             Layout(hwnd);
             if (g.btnMax) {
-                SetWindowTextW(g.btnMax, wParam == SIZE_MAXIMIZED ? L"还原" : L"最大化");
+                SetWindowTextW(g.btnMax, wParam == SIZE_MAXIMIZED ? T(Str::BtnRestore) : T(Str::BtnMaximize));
                 InvalidateRect(g.btnMax, nullptr, FALSE);
             }
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -2292,6 +2480,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_DEVICECHANGE:
+            if (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE) {
+                PathResolver::RefreshDeviceMap();
+            }
+            return 0;
+
         case WM_DROPFILES: {
             HDROP hdrop = reinterpret_cast<HDROP>(wParam);
             const UINT n = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
@@ -2310,8 +2504,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_APP_SHELL_PATHS: {
             auto* paths = reinterpret_cast<std::vector<std::wstring>*>(lParam);
+            if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
             if (paths) {
-                AddPaths(*paths);
+                if (!paths->empty()) AddPaths(*paths);
                 delete paths;
             }
             return 0;
@@ -2331,23 +2527,29 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_APP_SCAN_ITEM: {
             std::unique_ptr<ScanMsg> m(reinterpret_cast<ScanMsg*>(lParam));
             if (!m) return 0;
-            UiItem* it = FindItem(m->id);
-            if (!it) return 0;
+            const int idx = FindItemIndex(m->id);
+            if (idx < 0) return 0;
             if (m->remove) {
                 // NotFound 是终止态：直接移除该行
-                for (size_t i = 0; i < g.items.size(); ++i) {
-                    if (g.items[i].id == m->id) { g.items.erase(g.items.begin() + i); break; }
-                }
+                g.items.erase(g.items.begin() + idx);
+                RefreshFileList();
             } else {
+                UiItem& target = g.items[static_cast<size_t>(idx)];
                 UiItem merged = m->item;
-                merged.path = it->path;
-                merged.canonical = it->canonical.empty() ? m->item.canonical : it->canonical;
-                merged.verdict = it->verdict;
-                merged.rule = it->rule;
-                merged.reason = it->reason;
-                *it = std::move(merged);
+                merged.path = target.path;
+                if (m->updatePolicy) {
+                    // 深扫结果来自提权侧权威裁决：更新 verdict / rule / reason / canonical
+                    if (merged.canonical.empty()) merged.canonical = target.canonical;
+                } else {
+                    merged.canonical = target.canonical.empty() ? m->item.canonical : target.canonical;
+                    merged.verdict = target.verdict;
+                    merged.rule = target.rule;
+                    merged.reason = target.reason;
+                }
+                target = std::move(merged);
+                // 局部更新单行，保留选中状态与滚动条位置
+                UpdateFileRow(idx);
             }
-            RefreshFileList();
             RefreshProcessList();
             return 0;
         }
@@ -2380,34 +2582,41 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return CDRF_DODEFAULT;
             }
 
-            if (hdr->idFrom == reinterpret_cast<UINT_PTR>(g.listFiles) && hdr->code == LVN_ITEMCHANGED) {
-                RefreshProcessList();
+            if (hdr->hwndFrom == g.listFiles && hdr->code == LVN_ITEMCHANGED) {
+                auto* lv = reinterpret_cast<NMLISTVIEW*>(lParam);
+                if ((lv->uChanged & LVIF_STATE) &&
+                    ((lv->uNewState ^ lv->uOldState) & LVIS_SELECTED)) {
+                    RefreshProcessList();
+                }
                 return 0;
             }
-            if (hdr->idFrom == reinterpret_cast<UINT_PTR>(g.listFiles) && hdr->code == NM_DBLCLK) {
+            if (hdr->hwndFrom == g.listFiles && hdr->code == NM_DBLCLK) {
                 auto* nv = reinterpret_cast<NMITEMACTIVATE*>(lParam);
                 if (nv->iItem >= 0 && static_cast<size_t>(nv->iItem) < g.items.size()) {
-                    const auto& it = g.items[nv->iItem];
+                    const auto& it = g.items[static_cast<size_t>(nv->iItem)];
                     if (it.verdict == Verdict::Deny) ShowDeniedDialog(it);
                 }
                 return 0;
             }
-            if (hdr->idFrom == reinterpret_cast<UINT_PTR>(g.listProcs) && hdr->code == NM_DBLCLK) {
+            if (hdr->hwndFrom == g.listProcs && hdr->code == NM_DBLCLK) {
                 auto* nv = reinterpret_cast<NMITEMACTIVATE*>(lParam);
                 const int i = nv->iItem;
                 if (i >= 0) {
-                    // 打开进程所在目录（用户在界面上能立刻知道这是哪个软件）
-                    wchar_t name[256]{};
-                    ListView_GetItemText(g.listProcs, i, 0, name, ARRAYSIZE(name));
-                    for (const auto& it : g.items) {
-                        for (const auto& ow : it.owners) {
-                            if (ow.name == name && !ow.fullPath.empty()) {
-                                PIDLIST_ABSOLUTE pidl = nullptr;
-                                if (SUCCEEDED(SHParseDisplayName(ow.fullPath.c_str(), nullptr, &pidl, 0, nullptr))) {
-                                    SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
-                                    CoTaskMemFree(pidl);
+                    // 按 PID 列精确定位进程（同名多进程不会误开第一个）
+                    wchar_t pidBuf[32]{};
+                    ListView_GetItemText(g.listProcs, i, 1, pidBuf, ARRAYSIZE(pidBuf));
+                    const DWORD clickedPid = static_cast<DWORD>(wcstoul(pidBuf, nullptr, 10));
+                    if (clickedPid != 0) {
+                        for (const auto& it : g.items) {
+                            for (const auto& ow : it.owners) {
+                                if (ow.pid == clickedPid && !ow.fullPath.empty()) {
+                                    PIDLIST_ABSOLUTE pidl = nullptr;
+                                    if (SUCCEEDED(SHParseDisplayName(ow.fullPath.c_str(), nullptr, &pidl, 0, nullptr))) {
+                                        SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+                                        CoTaskMemFree(pidl);
+                                    }
+                                    return 0;
                                 }
-                                return 0;
                             }
                         }
                     }
@@ -2455,12 +2664,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_DELETE: StartOp(IpcOp::Delete, L""); return 0;
                 case ID_RENAME: {
                     auto sel = SelectedItems();
-                    if (sel.empty()) return 0;
-                    const std::wstring newFull = PickNewName(hwnd, sel.front()->path);
+                    UiItem* target = nullptr;
+                    int denied = 0;
+                    for (auto* it : sel) {
+                        if (!it) continue;
+                        if (it->verdict == Verdict::Deny) { ++denied; continue; }
+                        if (it->state == OccupancyState::NotFound) continue;
+                        target = it;
+                        break;
+                    }
+                    if (!target) {
+                        MessageBoxW(hwnd,
+                                    denied ? T(Str::DlgNoTargetsDenied) : T(Str::DlgNoTargets),
+                                    L"Unlocker", MB_ICONINFORMATION | MB_OK);
+                        return 0;
+                    }
+                    const std::wstring targetPath = target->path;
+                    const std::wstring newFull = PickNewName(hwnd, targetPath);
                     if (newFull.empty()) return 0;
                     const size_t slash = newFull.find_last_of(L'\\');
                     const std::wstring name = slash == std::wstring::npos ? newFull : newFull.substr(slash + 1);
-                    StartOp(IpcOp::Rename, name);
+                    StartOpForPaths(IpcOp::Rename, name, { targetPath });
                     return 0;
                 }
                 case ID_MOVE: {
@@ -2501,13 +2725,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
             }
-            std::lock_guard<std::mutex> lk(g.workerMutex);
-            g.worker.Stop();
+            // 不在 UI 线程上加锁 workerMutex（工作线程在 UAC/IPC 期间长期持锁，加锁必卡死 UI）：
+            // 先置退出标志并取消在途管道 I/O，等消息循环结束后再统一 join 线程并关闭 worker。
+            g.shuttingDown.store(true, std::memory_order_release);
+            g.worker.CancelActiveIo();
             DestroyWindow(hwnd);
             return 0;
         }
 
         case WM_DESTROY:
+            g.hwnd = nullptr;
             PostQuitMessage(0);
             return 0;
 
@@ -2531,6 +2758,10 @@ int GuiMain(HINSTANCE inst, const std::vector<std::wstring>& initialPaths, int n
     theme::InitProcess();   // 必须在第一个窗口出现之前：uxtheme 的进程级深色偏好只生效一次
 
     LogInit(L"Unlocker");
+    if (IsUiElevated()) {
+        // 管理员身份直接启动 UI 时补全 Debug/Backup/Restore 特权，确保本地扫描与操作能力完整
+        EnableWorkerPrivileges();
+    }
     PathResolver::Init();
     std::wstring perr;
     if (!PolicyGuard::Init(&perr) || PolicyGuard::FailClosed()) {
@@ -2598,9 +2829,12 @@ int GuiMain(HINSTANCE inst, const std::vector<std::wstring>& initialPaths, int n
         DispatchMessageW(&msg);
     }
 
-    // 收尾：等工作线程退出后再销毁共享状态，避免访问已释放内存
+    // 收尾：先确保退出标志生效、取消在途管道 I/O，等工作线程全部退出后再销毁共享状态
+    g.shuttingDown.store(true, std::memory_order_release);
+    g.worker.CancelActiveIo();
     if (g.opThread.joinable()) g.opThread.join();
-    for (auto& t : g.scanThreads) if (t.joinable()) t.join();
+    for (auto& task : g.scanThreads) if (task.th.joinable()) task.th.join();
+    g.scanThreads.clear();
 
     {
         std::lock_guard<std::mutex> lk(g.workerMutex);

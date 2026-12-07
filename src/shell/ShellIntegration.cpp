@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "common/Lang.h"
+#include "common/StringUtil.h"
 
 namespace ul::shell {
 namespace {
@@ -102,8 +103,8 @@ bool IsInstalled() {
     if (!ReadCommand(kFileKey, &file) || !ReadCommand(kDirKey, &dir) || !ReadCommand(kBgKey, &bg)) {
         return false;
     }
-    return file == CommandFor(L"\"%1\"") && dir == CommandFor(L"\"%1\"") &&
-           bg == CommandFor(L"\"%V\"");
+    return IEquals(file, CommandFor(L"\"%1\"")) && IEquals(dir, CommandFor(L"\"%1\"")) &&
+           IEquals(bg, CommandFor(L"\"%V\""));
 }
 
 bool Install() {

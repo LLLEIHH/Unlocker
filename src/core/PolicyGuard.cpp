@@ -4,10 +4,13 @@
 #include <winioctl.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <string>
 
 #include "common/Log.h"
@@ -40,6 +43,7 @@ struct State {
     bool        failClosed = false;
     bool        crcOk      = true;
     bool        testBadCrc = false;
+    DWORD       driveMask  = 0;
     std::wstring windowsDir;
     std::wstring programFiles;
     std::wstring programFilesX86;
@@ -48,10 +52,14 @@ struct State {
     std::vector<std::wstring> volumeRoots;   // "C:\" 大写
     std::set<std::wstring>    hardDeniedIds; // FILE_ID 集合
     std::vector<std::wstring> expanded;      // 与 kRules 一一对应的展开模式（大写）
+    // 按盘符缓存分区保护检查（-1 未查 / 0 非保护 / 1 保护分区），热插拔卷时自动失效
+    std::array<std::atomic<int>, 26> partCache{};
 };
 
-std::mutex g_mutex;
-State      g_state;
+std::shared_mutex g_mutex;
+State             g_state;
+std::atomic<bool> g_readyAtomic{false};
+std::atomic<bool> g_failClosedAtomic{false};
 
 std::wstring GetKnownFolder(REFKNOWNFOLDERID id) {
     PWSTR p = nullptr;
@@ -66,6 +74,21 @@ std::wstring GetKnownFolder(REFKNOWNFOLDERID id) {
 std::wstring UpperSeparators(std::wstring p) {
     for (auto& c : p) if (c == L'/') c = L'\\';
     return ToUpper(p);
+}
+
+void ResetPartCache() {
+    for (auto& slot : g_state.partCache) slot.store(-1, std::memory_order_relaxed);
+}
+
+void RefreshVolumesLocked() {
+    g_state.volumeRoots.clear();
+    g_state.driveMask = GetLogicalDrives();
+    wchar_t drives[512]{};
+    DWORD n = GetLogicalDriveStringsW(static_cast<DWORD>(std::size(drives)), drives);
+    if (n > 0 && n < std::size(drives)) {
+        for (wchar_t* p = drives; *p; p += wcslen(p) + 1) g_state.volumeRoots.emplace_back(UpperSeparators(p));
+    }
+    ResetPartCache();
 }
 
 std::wstring ExpandPattern(const std::wstring& pattern) {
@@ -119,18 +142,23 @@ bool WildcardMatch(const std::wstring& text, const std::wstring& pat) {
 bool PrefixMatch(const std::wstring& cand, const std::wstring& pat) {
     if (pat.empty()) return false;
 
-    // 以单个反斜杠开头的模式表示「卷根之后的固定片段」，例如 System Volume Information
+    std::wstring trimmedPat = pat;
+    while (!trimmedPat.empty() && trimmedPat.back() == L'\\') trimmedPat.pop_back();
+    if (trimmedPat.empty()) return false;
+
+    // 以单个反斜杠开头的模式表示「卷根之后的固定片段」，例如 \System Volume Information\
+    // 必须同时命中目录本身（C:\System Volume Information）及其子项，且遵循路径分隔符边界
     if (pat.size() >= 2 && pat[0] == L'\\' && pat[1] != L'\\') {
         size_t pos = 0;
-        while ((pos = cand.find(pat, pos)) != std::wstring::npos) {
-            if (pos == 0 || cand[pos - 1] == L':') return true;
+        while ((pos = cand.find(trimmedPat, pos)) != std::wstring::npos) {
+            const bool startsAtRoot = (pos == 0 || cand[pos - 1] == L':');
+            const size_t end = pos + trimmedPat.size();
+            const bool endsAtBoundary = (end == cand.size() || cand[end] == L'\\');
+            if (startsAtRoot && endsAtBoundary) return true;
             ++pos;
         }
         return false;
     }
-
-    std::wstring trimmedPat = pat;
-    while (!trimmedPat.empty() && trimmedPat.back() == L'\\') trimmedPat.pop_back();
 
     // 目录本身也要命中：C:\WINDOWS\SYSTEM32\DRIVERS
     if (cand == trimmedPat) return true;
@@ -141,6 +169,21 @@ bool PrefixMatch(const std::wstring& cand, const std::wstring& pat) {
     return cand[pat.size()] == L'\\';
 }
 
+// 判断 cand 是否是 targetPat 的严格祖先目录（例如 C:\WINDOWS 或 C:\WINDOWS\SYSTEM32 是
+// C:\WINDOWS\SYSTEM32\DRIVERS\ 的祖先目录），防止对包含硬禁子项的父目录直接改名/移动/删除
+bool IsStrictAncestorOf(const std::wstring& cand, const std::wstring& targetPat) {
+    if (cand.empty() || targetPat.empty()) return false;
+    std::wstring c = cand;
+    while (c.size() > 3 && c.back() == L'\\') c.pop_back();
+    std::wstring t = targetPat;
+    while (t.size() > 3 && t.back() == L'\\') t.pop_back();
+
+    if (c.size() < 3 || c[1] != L':' || c[2] != L'\\') return false;
+    if (c.size() == 3) return false;   // 卷根交由 BL-007 精确处理
+    if (c.size() >= t.size()) return false;
+    return t.compare(0, c.size(), c) == 0 && t[c.size()] == L'\\';
+}
+
 bool GlobMatch(const std::wstring& cand, const std::wstring& pat) {
     size_t cp = cand.find_last_of(L'\\');
     size_t pp = pat.find_last_of(L'\\');
@@ -149,9 +192,8 @@ bool GlobMatch(const std::wstring& cand, const std::wstring& pat) {
     return WildcardMatch(cand.substr(cp + 1), pat.substr(pp + 1));
 }
 
-bool IsProtectedPartition(const std::wstring& path) {
-    if (path.size() < 3 || path[1] != L':') return false;
-    const std::wstring volume = std::wstring(L"\\\\.\\") + path.substr(0, 2);
+bool QueryProtectedPartitionUncached(wchar_t driveLetter) {
+    const std::wstring volume = std::wstring(L"\\\\.\\") + driveLetter + L":";
     HANDLE h = CreateFileW(volume.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -172,11 +214,28 @@ bool IsProtectedPartition(const std::wstring& path) {
     return deny;
 }
 
+bool IsProtectedPartition(const std::wstring& path) {
+    if (path.size() < 2 || path[1] != L':') return false;
+    wchar_t ch = path[0];
+    if (ch >= L'a' && ch <= L'z') ch = static_cast<wchar_t>(ch - L'a' + L'A');
+    if (ch < L'A' || ch > L'Z') return false;
+    const size_t idx = static_cast<size_t>(ch - L'A');
+    const int cached = g_state.partCache[idx].load(std::memory_order_relaxed);
+    if (cached >= 0) return cached != 0;
+    const bool deny = QueryProtectedPartitionUncached(ch);
+    g_state.partCache[idx].store(deny ? 1 : 0, std::memory_order_relaxed);
+    return deny;
+}
+
 struct Accum {
     bool         deny = false;
     RuleId       denyId{};
     Severity     denySeverity = Severity::Crit;
     std::wstring denyReason;
+
+    bool         ancestorDeny = false;
+    RuleId       ancestorDenyId{};
+    std::wstring ancestorDenyReason;
 
     bool         allowExplicit = false;
     RuleId       allowId{};
@@ -195,29 +254,48 @@ void MatchCandidate(const std::wstring& cand, Accum& acc) {
         const RuleRow& row = kRules[i];
         const std::wstring& pat = g_state.expanded[i];
         bool hit = false;
+        bool ancestorHit = false;
 
         switch (row.type) {
             case MatchType::Exact: {
                 if (pat.find(L"<ANYVOLUMEROOT>") != std::wstring::npos) {
                     std::wstring suffix = pat.substr(std::wstring(L"<ANYVOLUMEROOT>").size());
                     for (const auto& root : g_state.volumeRoots) {
-                        std::wstring r = UpperSeparators(root);
-                        std::wstring tail = ToUpper(suffix);
-                        if (!r.empty() && r.back() == L'\\' && !tail.empty() && tail.front() == L'\\') {
+                        std::wstring tail = suffix;
+                        if (!root.empty() && root.back() == L'\\' && !tail.empty() && tail.front() == L'\\') {
                             tail.erase(tail.begin());
                         }
-                        if (cand == r + tail) { hit = true; break; }
+                        const std::wstring full = root + tail;
+                        if (cand == full) { hit = true; break; }
+                        if (row.verdict == Verdict::Deny && IsStrictAncestorOf(cand, full)) {
+                            ancestorHit = true;
+                        }
                     }
                 } else {
                     hit = (cand == pat);
+                    if (!hit && row.verdict == Verdict::Deny && IsStrictAncestorOf(cand, pat)) {
+                        ancestorHit = true;
+                    }
                 }
                 break;
             }
             case MatchType::Prefix:
                 hit = PrefixMatch(cand, pat);
+                if (!hit && row.verdict == Verdict::Deny && IsStrictAncestorOf(cand, pat)) {
+                    ancestorHit = true;
+                }
                 break;
             case MatchType::Glob:
                 hit = GlobMatch(cand, pat);
+                if (!hit && row.verdict == Verdict::Deny) {
+                    const size_t slash = pat.find_last_of(L'\\');
+                    if (slash != std::wstring::npos) {
+                        const std::wstring dirPat = pat.substr(0, slash);
+                        if (cand == dirPat || IsStrictAncestorOf(cand, dirPat)) {
+                            ancestorHit = true;
+                        }
+                    }
+                }
                 break;
             case MatchType::VolumeRoot:
                 hit = IsVolumeRoot(cand);
@@ -227,7 +305,11 @@ void MatchCandidate(const std::wstring& cand, Accum& acc) {
                 break;
             case MatchType::Self:
                 hit = (!g_state.selfExeKey.empty() && cand == g_state.selfExeKey) ||
-                      (!g_state.selfDirKey.empty() && IStartsWith(cand, g_state.selfDirKey + L"\\"));
+                      (!g_state.selfDirKey.empty() &&
+                       (cand == g_state.selfDirKey || IStartsWith(cand, g_state.selfDirKey + L"\\")));
+                if (!hit && !g_state.selfDirKey.empty() && IsStrictAncestorOf(cand, g_state.selfDirKey)) {
+                    ancestorHit = true;
+                }
                 break;
             case MatchType::FileId:
             case MatchType::Count:
@@ -235,7 +317,14 @@ void MatchCandidate(const std::wstring& cand, Accum& acc) {
                 break;
         }
 
-        if (!hit) continue;
+        if (!hit) {
+            if (ancestorHit && !acc.ancestorDeny) {
+                acc.ancestorDeny = true;
+                acc.ancestorDenyId = row.id;
+                acc.ancestorDenyReason = std::wstring(L"该目录包含受保护的关键路径（") + row.reason + L"），禁止操作整个目录";
+            }
+            continue;
+        }
 
         switch (row.verdict) {
             case Verdict::Deny:
@@ -370,7 +459,7 @@ bool PolicyGuard::GetFileIdKey(const std::wstring& path, std::wstring* key) {
 }
 
 bool PolicyGuard::Init(std::wstring* err) {
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::unique_lock<std::shared_mutex> lk(g_mutex);
     if (g_state.ready) return !g_state.failClosed;
 
     PathResolver::Init();
@@ -379,6 +468,7 @@ bool PolicyGuard::Init(std::wstring* err) {
     if (GetWindowsDirectoryW(win, MAX_PATH) == 0) {
         if (err) *err = L"无法获取 Windows 目录";
         g_state.failClosed = true;
+        g_failClosedAtomic.store(true, std::memory_order_release);
         return false;
     }
     g_state.windowsDir       = NormalizeSeparators(std::wstring(win));
@@ -387,11 +477,7 @@ bool PolicyGuard::Init(std::wstring* err) {
     g_state.selfExeKey       = ToUpper(PathResolver::Normalize(PathResolver::SelfExePath()));
     g_state.selfDirKey       = ToUpper(PathResolver::Normalize(PathResolver::SelfDir()));
 
-    wchar_t drives[512]{};
-    DWORD n = GetLogicalDriveStringsW(static_cast<DWORD>(std::size(drives)), drives);
-    if (n > 0 && n < std::size(drives)) {
-        for (wchar_t* p = drives; *p; p += wcslen(p) + 1) g_state.volumeRoots.emplace_back(p);
-    }
+    RefreshVolumesLocked();
 
     g_state.expanded.clear();
     g_state.expanded.reserve(kRuleCount);
@@ -427,6 +513,8 @@ bool PolicyGuard::Init(std::wstring* err) {
     g_state.crcOk      = crcOk;
     g_state.failClosed = badPattern || !crcOk || !semanticOk;
     g_state.ready      = true;
+    g_failClosedAtomic.store(g_state.failClosed, std::memory_order_release);
+    g_readyAtomic.store(true, std::memory_order_release);
 
     if (err && g_state.failClosed) *err = L"规则表自检失败，已降级为保护模式（全部拒绝）";
     LogI(L"PolicyGuard 初始化：规则 " + std::to_wstring(kRuleCount) + L" 条，FILE_ID " +
@@ -435,14 +523,16 @@ bool PolicyGuard::Init(std::wstring* err) {
     return !g_state.failClosed;
 }
 
-bool PolicyGuard::Ready()      { return g_state.ready; }
-bool PolicyGuard::FailClosed() { return g_state.failClosed; }
+bool PolicyGuard::Ready()      { return g_readyAtomic.load(std::memory_order_acquire); }
+bool PolicyGuard::FailClosed() { return g_failClosedAtomic.load(std::memory_order_acquire); }
 
 void PolicyGuard::TestForceCrcFailure(bool on) {
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::unique_lock<std::shared_mutex> lk(g_mutex);
     g_state.testBadCrc = on;
     g_state.ready      = false;   // 允许重新走一遍自检
     g_state.failClosed = false;
+    g_readyAtomic.store(false, std::memory_order_release);
+    g_failClosedAtomic.store(false, std::memory_order_release);
 }
 
 std::string PolicyGuard::SerializeRulesForCrc() {
@@ -466,10 +556,23 @@ std::string PolicyGuard::SerializeRulesForCrc() {
 }
 
 PolicyResult PolicyGuard::Evaluate(const std::wstring& rawPath) {
-    if (!g_state.ready) {
+    if (!g_readyAtomic.load(std::memory_order_acquire)) {
         std::wstring err;
         Init(&err);
     }
+
+    // 热插拔卷变化时刷新卷列表与分区缓存
+    {
+        const DWORD curMask = GetLogicalDrives();
+        std::shared_lock<std::shared_mutex> slk(g_mutex);
+        if (curMask != g_state.driveMask) {
+            slk.unlock();
+            std::unique_lock<std::shared_mutex> ulk(g_mutex);
+            if (curMask != g_state.driveMask) RefreshVolumesLocked();
+        }
+    }
+
+    std::shared_lock<std::shared_mutex> lk(g_mutex);
     if (g_state.failClosed) {
         return FailClosedResult(rawPath, L"内置规则表自检失败，为避免误删系统文件，所有操作已临时拒绝。请重新安装本程序。");
     }
@@ -490,6 +593,14 @@ PolicyResult PolicyGuard::Evaluate(const std::wstring& rawPath) {
 
     const std::wstring normRaw = PathResolver::Normalize(rawPath);
     if (!IEquals(normRaw, canon)) MatchCandidate(ToUpper(normRaw), acc);
+
+    // 直接命中 Deny 优先；其次是「包含硬禁子项的祖先目录」（例如 C:\Windows / C:\Windows\System32）
+    if (!acc.deny && acc.ancestorDeny) {
+        acc.deny = true;
+        acc.denyId = acc.ancestorDenyId;
+        acc.denySeverity = Severity::Crit;
+        acc.denyReason = acc.ancestorDenyReason;
+    }
 
     // FILE_ID 双表：硬链接绕过路径规则（T22）。
     // 路径规则已经命中 Deny 时保留更具体的规则 ID（用户看到 BL-003 比 BL-013 更有用）。
@@ -541,10 +652,127 @@ PolicyResult PolicyGuard::Evaluate(const std::wstring& rawPath) {
     return r;
 }
 
-PolicyResult PolicyGuard::EvaluateBatch(const std::vector<std::wstring>& paths) {
-    PolicyResult worst = Evaluate(paths.empty() ? std::wstring() : paths.front());
-    if (paths.empty()) return worst;
+PolicyResult PolicyGuard::EvaluateDestination(const std::wstring& destPath) {
+    if (!g_readyAtomic.load(std::memory_order_acquire)) {
+        std::wstring err;
+        Init(&err);
+    }
 
+    // 若目标路径已存在，直接走完整 Evaluate（含 FILE_ID 硬链接检查）
+    if (!destPath.empty() && GetFileAttributesW(destPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return Evaluate(destPath);
+    }
+
+    {
+        const DWORD curMask = GetLogicalDrives();
+        std::shared_lock<std::shared_mutex> slk(g_mutex);
+        if (curMask != g_state.driveMask) {
+            slk.unlock();
+            std::unique_lock<std::shared_mutex> ulk(g_mutex);
+            if (curMask != g_state.driveMask) RefreshVolumesLocked();
+        }
+    }
+
+    std::shared_lock<std::shared_mutex> lk(g_mutex);
+    if (g_state.failClosed) {
+        return FailClosedResult(destPath, L"内置规则表自检失败，为避免误删系统文件，所有操作已临时拒绝。请重新安装本程序。");
+    }
+
+    PolicyResult r;
+    r.target = destPath;
+
+    const std::wstring normDest = PathResolver::Normalize(destPath);
+    std::wstring canonDest = normDest;
+    bool ancestorResolved = false;
+
+    // 沿父目录向上找到最近存在的目录，解开其重解析点/8.3 短名后再拼回尚不存在的尾部
+    std::wstring cur = normDest;
+    std::wstring tail;
+    for (;;) {
+        const size_t slash = cur.find_last_of(L'\\');
+        if (slash == std::wstring::npos) break;
+        const bool isRootSlash = (slash == 2 && cur.size() >= 3 && cur[1] == L':');
+        const std::wstring parent = isRootSlash ? cur.substr(0, 3) : cur.substr(0, slash);
+        const std::wstring seg = cur.substr(slash + 1);
+        if (!seg.empty()) {
+            tail = tail.empty() ? seg : (seg + L"\\" + tail);
+        }
+        if (GetFileAttributesW(parent.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            bool ok = false;
+            std::wstring canonParent = PathResolver::CanonicalPath(parent, &ok);
+            if (!canonParent.empty()) {
+                ancestorResolved = ok;
+                if (tail.empty()) {
+                    canonDest = canonParent;
+                } else {
+                    canonDest = (canonParent.back() == L'\\') ? (canonParent + tail)
+                                                              : (canonParent + L"\\" + tail);
+                }
+            }
+            break;
+        }
+        if (isRootSlash || parent == cur) break;
+        cur = parent;
+    }
+
+    r.canonical = canonDest;
+
+    Accum acc;
+    MatchCandidate(ToUpper(canonDest), acc);
+    if (!IEquals(normDest, canonDest)) MatchCandidate(ToUpper(normDest), acc);
+
+    if (!acc.deny && acc.ancestorDeny) {
+        acc.deny = true;
+        acc.denyId = acc.ancestorDenyId;
+        acc.denySeverity = Severity::Crit;
+        acc.denyReason = acc.ancestorDenyReason;
+    }
+
+    if (acc.deny) {
+        r.verdict = Verdict::Deny;
+        r.ruleId = acc.denyId;
+        r.severity = acc.denySeverity;
+        r.reason = acc.denyReason;
+        return r;
+    }
+    if (acc.allowExplicit) {
+        r.verdict = Verdict::Allow;
+        r.ruleId = acc.allowId;
+        r.severity = Severity::Info;
+        r.reason = acc.allowReason;
+        return r;
+    }
+    if (acc.confirm) {
+        r.verdict = Verdict::Confirm;
+        r.ruleId = acc.confirmId;
+        r.severity = acc.confirmSeverity;
+        r.reason = acc.confirmReason;
+        return r;
+    }
+
+    r.verdict = Verdict::Allow;
+    r.ruleId = RuleId::BL_NONE;
+    r.severity = Severity::Info;
+    r.reason = L"";
+
+    if (!ancestorResolved) {
+        r.verdict = Verdict::Confirm;
+        r.severity = Severity::High;
+        r.reason = L"无法解析目标所在父目录的真实路径，按高危操作处理";
+        r.truncated = true;
+    }
+    return r;
+}
+
+PolicyResult PolicyGuard::EvaluateBatch(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) {
+        PolicyResult r;
+        r.verdict = Verdict::Allow;
+        r.ruleId = RuleId::BL_NONE;
+        return r;
+    }
+
+    PolicyResult worst = Evaluate(paths.front());
     for (size_t i = 1; i < paths.size(); ++i) {
         PolicyResult r = Evaluate(paths[i]);
         if (static_cast<int>(r.verdict) > static_cast<int>(worst.verdict)) worst = r;
@@ -559,23 +787,53 @@ PolicyResult PolicyGuard::EvaluateBatch(const std::vector<std::wstring>& paths) 
 }
 
 PolicyResult PolicyGuard::EvaluateProcess(const std::wstring& imageFullPath, DWORD pid) {
+    if (!g_readyAtomic.load(std::memory_order_acquire)) {
+        std::wstring err;
+        Init(&err);
+    }
+    if (g_failClosedAtomic.load(std::memory_order_acquire)) {
+        return FailClosedResult(imageFullPath, L"内置规则表自检失败，拒绝终止任何进程。");
+    }
+
     PolicyResult r;
     r.target = imageFullPath;
     r.canonical = imageFullPath;
 
     if (pid == GetCurrentProcessId()) {
         r.verdict = Verdict::Deny;
-        r.ruleId = RuleId::BL_NONE;
+        r.ruleId = RuleId::BL_014;
         r.severity = Severity::Crit;
         r.reason = L"不能结束本程序自身";
         return r;
     }
-    if (!imageFullPath.empty()) {
-        PolicyResult pathResult = Evaluate(imageFullPath);
-        if (pathResult.Denied()) return pathResult;
-        r = pathResult;
+    if (pid == 0 || pid == 4 || imageFullPath.empty()) {
+        r.verdict = Verdict::Deny;
+        r.ruleId = RuleId::BL_NONE;
+        r.severity = Severity::Crit;
+        r.reason = L"无法识别或受系统保护的内核/关键进程，拒绝操作";
+        return r;
     }
-    return r;
+    PolicyResult pr = Evaluate(imageFullPath);
+    // 对进程而言，BL-014 仅保护本程序自身 exe（含硬链接），不应误拦仅仅放在同一目录
+    // （如 Downloads 或测试目录 build\Release）下的其它独立可执行文件（如 MakeLock.exe）。
+    if (pr.Denied() && pr.ruleId == RuleId::BL_014) {
+        std::shared_lock<std::shared_mutex> lk(g_mutex);
+        const std::wstring upperCanon = ToUpper(pr.canonical);
+        const bool isSelfExe = !g_state.selfExeKey.empty() && upperCanon == g_state.selfExeKey;
+        if (!isSelfExe) {
+            std::wstring idKey;
+            const bool isSelfHardLink = !g_state.hardDeniedIds.empty() &&
+                                        GetFileIdKey(pr.canonical, &idKey) &&
+                                        g_state.hardDeniedIds.count(idKey) != 0;
+            if (!isSelfHardLink) {
+                pr.verdict = Verdict::Allow;
+                pr.ruleId = RuleId::BL_NONE;
+                pr.severity = Severity::Info;
+                pr.reason.clear();
+            }
+        }
+    }
+    return pr;
 }
 
 std::wstring PolicyGuard::RuleName(RuleId id) {

@@ -81,6 +81,11 @@ void PipeClient::Stop() {
     Cleanup();
 }
 
+void PipeClient::CancelActiveIo() {
+    HANDLE h = pipe_;
+    if (h) CancelIoEx(h, nullptr);
+}
+
 bool PipeClient::Connect(std::wstring* err) {
     // worker 启动 + UAC 确认需要时间；5 秒内连不上就杀掉重来（4.10.5）
     const ULONGLONG deadline = GetTickCount64() + 5000;
@@ -90,8 +95,8 @@ bool PipeClient::Connect(std::wstring* err) {
             HANDLE h = CreateFileW(pipeName_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                                    OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
             if (h != INVALID_HANDLE_VALUE) {
-                // 消息模式（与服务端一致）
-                DWORD mode = PIPE_READMODE_MESSAGE;
+                // 协议已自带 4 字节长度前缀帧，统一使用字节流模式（无 ERROR_MORE_DATA 风险）
+                DWORD mode = PIPE_READMODE_BYTE;
                 SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
                 pipe_ = h;
                 return true;
@@ -111,7 +116,8 @@ bool PipeClient::Connect(std::wstring* err) {
 }
 
 bool PipeClient::EnsureStarted(std::wstring* err) {
-    if (pipe_ && hello_) return true;
+    // 空闲 5 分钟后 worker 会自行退出：必须校验 WorkerAlive()，否则下次请求必撞 BROKEN_PIPE
+    if (pipe_ && hello_ && WorkerAlive()) return true;
 
     // 旧 worker 残留（例如升级后 exe 变过）：先关掉再重拉，不要直接报错给用户
     if (pipe_ || proc_) {
@@ -208,10 +214,23 @@ bool PipeClient::Request(const IpcRequest& reqIn, const ResponseFn& fn, std::wst
     IpcRequest req = reqIn;
     if (req.id == 0) req.id = nextId_++;
 
-    if (!WriteFrame(pipe_, EncodeRequest(req), 15000)) {
-        if (err) *err = L"发送请求失败：" + ErrorWithCode(GetLastError());
-        Cleanup();
-        return false;
+    const std::string encoded = EncodeRequest(req);
+    if (!WriteFrame(pipe_, encoded, 15000)) {
+        const DWORD we = GetLastError();
+        // worker 可能恰好在发帧瞬间空闲退出：清理后透明重拉并重试一次
+        if (we == ERROR_BROKEN_PIPE || we == ERROR_NO_DATA || we == ERROR_PIPE_NOT_CONNECTED) {
+            Cleanup();
+            if (!EnsureStarted(err)) return false;
+            if (!WriteFrame(pipe_, encoded, 15000)) {
+                if (err) *err = L"发送请求失败：" + ErrorWithCode(GetLastError());
+                Cleanup();
+                return false;
+            }
+        } else {
+            if (err) *err = L"发送请求失败：" + ErrorWithCode(we);
+            Cleanup();
+            return false;
+        }
     }
 
     for (;;) {

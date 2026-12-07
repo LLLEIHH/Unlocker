@@ -40,9 +40,12 @@ public:
 
     static bool IsHardDenyProcessName(const std::wstring& name);
     static bool IsConfirmProcessName(const std::wstring& name);
+    static bool IsCriticalProcessHandle(HANDLE hProc);
 
-    // 进程列表（用于展示将被终止的对象）
+    // 进程列表（用于展示将被终止的对象，自动按 PID 去重）
     static std::vector<std::wstring> DescribeProcesses(const std::vector<DWORD>& pids);
+    // 读取进程的短名称（例如 svchost.exe），失败返回空
+    static std::wstring ProcessBaseName(DWORD pid);
 };
 
 }  // namespace ul

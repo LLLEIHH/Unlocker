@@ -138,6 +138,12 @@ int wmain() {
         Check(rep.descendantHandles >= 1, L"统计到子项句柄数",
               L"实际=" + std::to_wstring(rep.descendantHandles));
 
+        // 1a) ScanBatch 单次枚举同时扫描两个目录
+        auto batchReps = HandleScanner::ScanBatch({parent, childEx}, ScanOptions{ false, false });
+        Check(batchReps.size() == 2 && batchReps[0].subtreeLocked &&
+                  batchReps[1].state == OccupancyState::Free,
+              L"ScanBatch 单次枚举准确区分占用目录与空闲目录");
+
         bool sawVia = false;
         for (const auto& o : rep.owners) {
             if (!o.viaPath.empty() && o.proc.pid == lock.pid) {

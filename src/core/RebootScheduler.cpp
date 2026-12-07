@@ -20,15 +20,30 @@ bool ReadPending(std::vector<std::wstring>* entries) {
     bool ok = false;
     if (RegQueryValueExW(key, L"PendingFileRenameOperations", nullptr, &type, nullptr, &bytes) == ERROR_SUCCESS &&
         type == REG_MULTI_SZ && bytes > 0) {
-        std::vector<wchar_t> buf(bytes / sizeof(wchar_t) + 1, L'\0');
+        const size_t totalChars = bytes / sizeof(wchar_t);
+        std::vector<wchar_t> buf(totalChars + 2, L'\0');
+        DWORD actualBytes = bytes;
         if (RegQueryValueExW(key, L"PendingFileRenameOperations", nullptr, &type,
-                             reinterpret_cast<BYTE*>(buf.data()), &bytes) == ERROR_SUCCESS) {
-            for (size_t i = 0; i < buf.size();) {
-                const wchar_t* s = buf.data() + i;
-                const size_t len = wcslen(s);
-                if (len == 0) break;
-                if (entries) entries->emplace_back(s, len);
-                i += len + 1;
+                             reinterpret_cast<BYTE*>(buf.data()), &actualBytes) == ERROR_SUCCESS) {
+            const size_t chars = actualBytes / sizeof(wchar_t);
+            // PendingFileRenameOperations 以 (src, dst) 两串成对存放；
+            // 删除操作对应的 dst 是空串（产生 \0\0），绝不能在遇到空 dst 时提前 break！
+            for (size_t i = 0; i < chars;) {
+                const size_t srcLen = wcsnlen(buf.data() + i, chars - i);
+                if (srcLen == 0) break;   // 真正的表尾（空 src）
+                if (entries) entries->emplace_back(buf.data() + i, srcLen);
+                i += srcLen + 1;
+                if (i >= chars) break;
+
+                const size_t dstLen = wcsnlen(buf.data() + i, chars - i);
+                if (dstLen > 0) {
+                    const wchar_t* d = buf.data() + i;
+                    size_t dlen = dstLen;
+                    // MOVEFILE_REPLACE_EXISTING 会在 dst 前加 '!' 前缀
+                    if (d[0] == L'!' && dlen > 1) { ++d; --dlen; }
+                    if (entries) entries->emplace_back(d, dlen);
+                }
+                i += dstLen + 1;
             }
             ok = true;
         }
