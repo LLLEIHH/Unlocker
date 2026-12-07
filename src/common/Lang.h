@@ -146,6 +146,15 @@ enum class Str : int {
     ErrUnknown,
     ErrElevationCancelled,
     ErrWithCodeFmt,
+    MenuLocateProc,
+    MenuCopyPath,
+    MenuCopyPid,
+    MenuKillProc,
+    StatusKillDone,
+    StatusKillFailed,
+    KillConfirmReason,
+    KillHighRiskWarning,
+    DlgKillCancelled,
     Count
 };
 

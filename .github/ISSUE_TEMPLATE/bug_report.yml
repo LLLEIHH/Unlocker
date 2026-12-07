@@ -43,7 +43,7 @@ body:
     attributes:
       label: 版本
       description: Release 标签，或 `Unlocker.exe --version` 的输出
-      placeholder: v0.9 / Unlocker v0.9 (x64, protocol v3)
+      placeholder: v1.0 / Unlocker v1.0 (x64, protocol v4)
     validations:
       required: true
 

@@ -12,10 +12,12 @@
 #include <vector>
 
 #include "common/ErrorMap.h"
+#include "common/Lang.h"
 #include "common/Log.h"
 #include "common/StringUtil.h"
 #include "core/FileOps.h"
 #include "core/HandleScanner.h"
+#include "core/LockBreaker.h"
 #include "core/PathResolver.h"
 #include "core/PolicyGuard.h"
 #include "core/Privilege.h"
@@ -383,6 +385,134 @@ void HandleFileOp(SessionState* sess, const IpcRequest& req, const WorkerContext
     }
 }
 
+void HandleKill(SessionState* sess, const IpcRequest& req, const WorkerContext& ctx) {
+    const std::wstring caller = req.caller.empty() ? std::wstring(L"worker") : Utf8ToUtf16(req.caller);
+    const bool quiet = ctx.quiet || req.quiet;
+
+    BatchResult batch;
+    ItemResult it;
+    it.path = !req.expectedImage.empty() ? req.expectedImage : (L"PID " + std::to_wstring(req.pid));
+
+    auto finish = [&]() {
+        batch.items.push_back(std::move(it));
+        const int code = MapExitCode(batch);
+        sess->Send(json::Dump(BatchToJson(req.id, batch, code)));
+    };
+
+    if (PolicyGuard::FailClosed()) {
+        it.skipped = true;
+        it.policyDenied = true;
+        it.rule = L"FAIL-CLOSED";
+        it.message = L"规则表自检失败：已进入保护模式，拒绝终止任何进程。";
+        batch.skipCount = 1;
+        LogAudit(L"DENY", it.rule, it.path, it.path, L"KillProcess", caller);
+        finish();
+        return;
+    }
+
+    if (req.pid == 0 || req.pid == 4 || req.pid == GetCurrentProcessId() || req.pid == ctx.expectedUiPid) {
+        it.skipped = true;
+        it.policyDenied = true;
+        it.rule = (req.pid == 0 || req.pid == 4) ? L"SYSTEM-PROC" : L"BL-014";
+        it.message = (req.pid == 0 || req.pid == 4) ? L"不能结束内核系统进程。" : L"不能结束本程序自身或界面进程。";
+        batch.skipCount = 1;
+        LogAudit(L"DENY", it.rule, it.path, it.path, L"KillProcess", caller);
+        finish();
+        return;
+    }
+
+    {
+        HeartbeatGuard hb(sess, req.id, L"终止占用进程");
+        KillCheckResult chk = LockBreaker::InspectProcessForKill(req.pid, req.expectedImage);
+        if (!chk.fullPath.empty()) it.path = chk.fullPath;
+
+        if (!chk.allowed) {
+            if (chk.policyDenied) {
+                it.skipped = true;
+                it.policyDenied = true;
+                it.rule = chk.rule;
+                it.message = chk.message;
+                batch.skipCount = 1;
+                LogAudit(L"DENY", it.rule, it.path, it.path, L"KillProcess", caller);
+            } else {
+                it.ok = false;
+                it.code = chk.mismatch ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED;
+                it.message = chk.message;
+                batch.failCount = 1;
+            }
+            finish();
+            return;
+        }
+
+        const std::wstring procLabel = chk.name + L" (PID " + std::to_wstring(req.pid) + L")";
+        it.owners.push_back(procLabel);
+
+        // 单进程终止始终走 worker 端权威二次确认（不可关闭），--quiet 下直接返回 NeedConfirm
+        if (quiet) {
+            it.skipped = true;
+            it.needConfirm = true;
+            it.rule = chk.highRiskProc ? L"HIGH-RISK-PROC" : L"KILL-PROC";
+            it.message = L"终止进程需要用户确认（--quiet 模式已跳过）。";
+            batch.skipCount = 1;
+            batch.needConfirm = true;
+            finish();
+            return;
+        }
+
+        ConfirmRequest cr;
+        cr.op = L"kill";
+        cr.rule = chk.highRiskProc ? L"HIGH-RISK-PROC" : L"KILL-PROC";
+        cr.reason = chk.highRiskProc ? T(Str::KillHighRiskWarning) : T(Str::KillConfirmReason);
+        cr.paths.push_back(procLabel + L" — " + chk.fullPath);
+        const size_t maxCtx = std::min<size_t>(req.items.size(), 4);
+        for (size_t i = 0; i < maxCtx; ++i) {
+            cr.paths.push_back(L"[占用] " + req.items[i]);
+        }
+
+        bool confirmed = false;
+        if (!sess->disconnected.load(std::memory_order_acquire) &&
+            !sess->cancel.load(std::memory_order_acquire)) {
+            confirmed = ShowConfirmDialog(cr);
+            if (sess->disconnected.load(std::memory_order_acquire) ||
+                sess->cancel.load(std::memory_order_acquire)) {
+                confirmed = false;
+            }
+        }
+        if (!confirmed) {
+            it.skipped = true;
+            it.needConfirm = true;
+            it.rule = cr.rule;
+            it.message = T(Str::DlgKillCancelled);
+            batch.skipCount = 1;
+            batch.needConfirm = true;
+            LogAudit(L"CANCEL", cr.rule, chk.fullPath, chk.fullPath, L"KillProcess", caller);
+            finish();
+            return;
+        }
+
+        std::wstring msg;
+        bool polDenied = false;
+        const bool ok = LockBreaker::KillProcessVerified(req.pid, chk.fullPath, true, &msg, &polDenied);
+        it.level = 4;
+        it.message = msg;
+        if (ok) {
+            it.ok = true;
+            batch.okCount = 1;
+        } else if (polDenied) {
+            it.skipped = true;
+            it.policyDenied = true;
+            it.rule = L"POLICY-DENY";
+            batch.skipCount = 1;
+        } else {
+            it.ok = false;
+            it.code = ERROR_ACCESS_DENIED;
+            batch.failCount = 1;
+            LogE(L"终止进程失败 " + procLabel + L"：" + msg);
+        }
+    }
+    finish();
+}
+
 }  // namespace
 
 void PipeServer::SetTestMode(bool on) { g_testMode = on; }
@@ -544,6 +674,9 @@ int PipeServer::Run(const WorkerContext& ctx) {
             case IpcOp::Copy:
             case IpcOp::Reboot:
                 execThread = std::thread([&sess, req, ctx] { HandleFileOp(&sess, req, ctx); });
+                break;
+            case IpcOp::Kill:
+                execThread = std::thread([&sess, req, ctx] { HandleKill(&sess, req, ctx); });
                 break;
             default:
                 sess.Send(json::Dump(proto::ErrorResponse(req.id, kExitBadArgs, L"不支持的操作")));

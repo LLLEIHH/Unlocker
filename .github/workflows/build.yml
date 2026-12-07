@@ -41,6 +41,12 @@ jobs:
             }
           }
 
+      - name: 产物校验（PE / Manifest / 图标 / CLI 冒烟）
+        shell: pwsh
+        run: |
+          python tools/verify_release.py --allow-dynamic-crt build/Release/Unlocker.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Unlocker VERSION 0.9 LANGUAGES CXX)
+project(Unlocker VERSION 1.0 LANGUAGES CXX)
 
 if(NOT MSVC)
     message(FATAL_ERROR "Unlocker 只支持 MSVC（Win32 API / NTAPI）。")
@@ -113,6 +113,10 @@ if(UNLOCKER_BUILD_APP)
     add_executable(Unlocker WIN32
         src/main.cpp
         src/ui/MainWindow.cpp
+        src/ui/UiRenderer.cpp
+        src/ui/UiController.cpp
+        src/ui/SettingsDialog.cpp
+        src/ui/ShellPromptDialog.cpp
         src/ui/Theme.cpp
         src/ui/FilePicker.cpp
         src/ui/ElevationCheck.cpp

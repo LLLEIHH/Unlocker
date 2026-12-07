@@ -1,7 +1,8 @@
 #pragma once
 // 分级拆锁（方案 4.4）：副作用从小到大，任何一级成功就停。
-//   Level 0 正常删除 / Level 1 POSIX 语义删除 / Level 2 关闭远程句柄
-//   Level 3 卸映像（P2，未实现）/ Level 4 终止进程 / Level 5 重启后执行
+//   Level 0 正常操作 / Level 1 POSIX 语义删除 / Level 2 关闭远程句柄
+//   Level 3 远程卸 DLL 映像（正式不实现：跨进程注入 FreeLibrary 极易触发 EDR 告警且易导致宿主崩溃）
+//   Level 4 终止进程 / Level 5 重启后执行
 #include <windows.h>
 #include <string>
 #include <vector>
@@ -17,6 +18,17 @@ constexpr int kFileDispositionInfoEx = 21;
 constexpr DWORD kDispositionDelete        = 0x00000001;
 constexpr DWORD kDispositionPosixSemantics = 0x00000002;
 constexpr DWORD kDispositionIgnoreReadonly = 0x00000010;
+
+struct KillCheckResult {
+    bool         allowed      = false;
+    bool         policyDenied = false;
+    bool         highRiskProc = false;   // svchost.exe / explorer.exe
+    bool         mismatch     = false;   // PID 已退出或映像路径不匹配（疑似 PID 复用）
+    std::wstring name;
+    std::wstring fullPath;
+    std::wstring rule;
+    std::wstring message;
+};
 
 class LockBreaker {
 public:
@@ -34,6 +46,16 @@ public:
                                    bool includeDescendants = false);
 
     static bool CloseRemoteHandle(DWORD pid, HANDLE hRemote);
+
+    // 单进程终止前置核验（只读，不终止）：读取真实映像路径、校验 expectedImage 防 PID 复用、
+    // 检查关键进程与黑名单裁决，供 worker 拼装权威 Confirm 弹窗。
+    static KillCheckResult InspectProcessForKill(DWORD pid, const std::wstring& expectedImage);
+
+    // 单进程受控终止：在同一 OpenProcess 句柄内二次核验映像、关键进程、黑名单后才终止，
+    // 始终要求 confirmed == true。
+    static bool KillProcessVerified(DWORD pid, const std::wstring& expectedImage,
+                                    bool confirmed, std::wstring* message,
+                                    bool* policyDenied = nullptr);
 
     // Level 4：终止进程（先过黑名单；svchost/explorer 由调用方二次确认）
     static bool KillProcess(DWORD pid, bool confirmed, std::wstring* message);

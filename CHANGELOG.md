@@ -2,6 +2,23 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [1.0.0] - 2026-12-07
+
+### 新增
+
+- **进程列表右键菜单与受控单进程结束**：支持在占用进程列表右键「定位进程文件 / 复制进程路径 / 复制 PID / 结束该进程…」，新增协议 v4 `kill` 白名单 op；worker 端强制执行映像路径核验（防 PID 复用）、关键进程与黑名单拦截、二次确认及审计日志。
+- **发布校验与真机 UAC 验收体系**：新增零依赖产物校验脚本 `tools/verify_release.py`（校验 PE32+ / 静态 CRT 导入表 / 图标资源 / `RT_VERSION` 中文编码 / `asInvoker` Manifest / CLI 冒烟）、真机 UAC 辅助脚本 `tools/uac_verify.ps1` 与 `docs/RELEASE_CHECKLIST.md`；Release 工作流接入可选代码签名（Azure Trusted Signing / PFX）、`SHA256SUMS.txt` 与 SLSA 构建溯源。
+
+### 变更
+
+- **Win32 前端模块化重构**：将原单体 `MainWindow.cpp` 拆分为 `UiState.h`、`UiRenderer`、`UiController`、`SettingsDialog`、`ShellPromptDialog` 与精简后的 `MainWindow.cpp`。
+- **拆锁与保护加固**：批量扫描改用 `ScanBatch` 单次系统句柄快照、替换 `TerminateThread` 为异步协作超时、`PolicyGuard` 引入读写锁与受保护目录祖先防误删、增加目标路径 `EvaluateDestination` 裁决；移除遗留的 `UnlockerShell.dll` COM 扩展目标（卸载清理逻辑保留）。
+
+### 修复
+
+- 修复 `Resource.rc` 缺少 `#pragma code_page(65001)` 导致任务管理器与文件属性页中文描述乱码的问题。
+- 修复全量代码审查发现的 UI 回调、并发关闭、命名管道字节流帧同步、符号链接解析、重命名/复制边界及 `PendingFileRenameOperations` 读取等多处缺陷；回归测试扩充至 `40 / 20 / 9` 项全绿。
+
 ## [0.9.0] - 2026-11-07
 
 ### 新增

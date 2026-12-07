@@ -198,6 +198,218 @@ std::vector<std::wstring> LockBreaker::DescribeProcesses(const std::vector<DWORD
     return out;
 }
 
+KillCheckResult LockBreaker::InspectProcessForKill(DWORD pid, const std::wstring& expectedImage) {
+    KillCheckResult r;
+    if (PolicyGuard::FailClosed()) {
+        r.policyDenied = true;
+        r.rule = L"FAIL-CLOSED";
+        r.message = L"规则表自检失败：已进入保护模式，拒绝终止任何进程。";
+        return r;
+    }
+    if (pid == 0 || pid == 4) {
+        r.policyDenied = true;
+        r.rule = L"SYSTEM-PROC";
+        r.message = L"不能结束内核系统进程。";
+        return r;
+    }
+    if (pid == GetCurrentProcessId()) {
+        r.policyDenied = true;
+        r.rule = L"BL-014";
+        r.message = L"不能结束本程序自身。";
+        return r;
+    }
+
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_INVALID_PARAMETER) {
+            r.mismatch = true;
+            r.message = L"目标进程已退出，请重新扫描。";
+        } else {
+            r.policyDenied = true;
+            r.rule = L"PROTECTED-PROC";
+            r.message = L"该进程受系统保护（无法读取映像路径），拒绝结束它。";
+        }
+        return r;
+    }
+
+    DWORD exitCode = 0;
+    if (GetExitCodeProcess(h, &exitCode) && exitCode != STILL_ACTIVE) {
+        CloseHandle(h);
+        r.mismatch = true;
+        r.message = L"目标进程已退出，请重新扫描。";
+        return r;
+    }
+
+    const std::wstring fullPath = QueryImagePath(h);
+    const bool isCritical = IsCriticalProcessHandle(h);
+    CloseHandle(h);
+
+    if (fullPath.empty()) {
+        r.policyDenied = true;
+        r.rule = L"PROTECTED-PROC";
+        r.message = L"该进程受系统保护（无法读取映像路径），拒绝结束它。";
+        return r;
+    }
+
+    r.fullPath = fullPath;
+    r.name = BaseName(fullPath);
+
+    if (!expectedImage.empty()) {
+        const std::wstring normActual = PathResolver::Normalize(fullPath);
+        const std::wstring normExpect = PathResolver::Normalize(expectedImage);
+        if (!IEquals(normActual, normExpect)) {
+            r.mismatch = true;
+            r.message = L"目标进程映像已发生变化（疑似 PID 复用），已中止操作，请重新扫描。";
+            return r;
+        }
+    }
+
+    if (isCritical) {
+        r.policyDenied = true;
+        r.rule = L"CRITICAL-PROC";
+        r.message = r.name + L" (PID " + std::to_wstring(pid) +
+                    L") 已被系统标记为关键进程，结束它会立即导致系统蓝屏。此规则为内置保护，无法关闭。";
+        return r;
+    }
+
+    PolicyResult policy = PolicyGuard::EvaluateProcess(fullPath, pid);
+    if (policy.Denied()) {
+        r.policyDenied = true;
+        r.rule = PolicyGuard::RuleName(policy.ruleId);
+        r.message = PolicyGuard::ThreePartMessage(policy);
+        return r;
+    }
+
+    if (IsHardDenyProcessName(r.name)) {
+        r.policyDenied = true;
+        r.rule = L"CRITICAL-PROC";
+        r.message = r.name + L" 属于系统关键进程，结束它会导致系统蓝屏或立即重启。此规则为内置保护，无法关闭。";
+        return r;
+    }
+
+    r.highRiskProc = IsConfirmProcessName(r.name);
+    r.allowed = true;
+    return r;
+}
+
+bool LockBreaker::KillProcessVerified(DWORD pid, const std::wstring& expectedImage,
+                                      bool confirmed, std::wstring* message,
+                                      bool* policyDenied) {
+    if (policyDenied) *policyDenied = false;
+
+    if (PolicyGuard::FailClosed()) {
+        if (policyDenied) *policyDenied = true;
+        if (message) *message = L"规则表自检失败：已进入保护模式，拒绝终止任何进程。";
+        return false;
+    }
+    if (pid == 0 || pid == 4) {
+        if (policyDenied) *policyDenied = true;
+        if (message) *message = L"不能结束内核系统进程。";
+        return false;
+    }
+    if (pid == GetCurrentProcessId()) {
+        if (policyDenied) *policyDenied = true;
+        if (message) *message = L"不能结束本程序自身。";
+        return false;
+    }
+
+    // 单句柄完成「映像核验 + 关键进程检查 + 黑名单复核 + 终止」，彻底消除 PID 复用竞态
+    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                           FALSE, pid);
+    if (!h) {
+        const DWORD openErr = GetLastError();
+        if (openErr == ERROR_INVALID_PARAMETER) {
+            if (message) *message = L"目标进程已退出。";
+            return false;
+        }
+        HANDLE probe = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!probe) {
+            if (policyDenied) *policyDenied = true;
+            if (message) *message = L"该进程受系统保护（无法读取映像路径），拒绝结束它。";
+            return false;
+        }
+        const std::wstring name = BaseName(QueryImagePath(probe));
+        CloseHandle(probe);
+        if (message) {
+            *message = (name.empty() ? L"无法打开进程" : (name + L" 无法打开")) +
+                       L"（" + ErrorWithCode(openErr) + L"）";
+        }
+        return false;
+    }
+
+    const std::wstring fullPath = QueryImagePath(h);
+    if (fullPath.empty()) {
+        CloseHandle(h);
+        if (policyDenied) *policyDenied = true;
+        if (message) *message = L"该进程受系统保护（无法读取映像路径），拒绝结束它。";
+        return false;
+    }
+
+    if (!expectedImage.empty()) {
+        const std::wstring normActual = PathResolver::Normalize(fullPath);
+        const std::wstring normExpect = PathResolver::Normalize(expectedImage);
+        if (!IEquals(normActual, normExpect)) {
+            CloseHandle(h);
+            if (message) *message = L"目标进程映像已发生变化（疑似 PID 复用），已拒绝终止，请重新扫描。";
+            return false;
+        }
+    }
+
+    const std::wstring name = BaseName(fullPath);
+    if (IsCriticalProcessHandle(h)) {
+        CloseHandle(h);
+        if (policyDenied) *policyDenied = true;
+        if (message) {
+            *message = name + L" (PID " + std::to_wstring(pid) +
+                       L") 已被系统标记为关键进程，结束它会立即导致系统蓝屏。此规则为内置保护，无法关闭。";
+        }
+        LogAudit(L"DENY", L"CRITICAL-PROC", fullPath, fullPath, L"KillProcess", L"worker");
+        return false;
+    }
+
+    PolicyResult policy = PolicyGuard::EvaluateProcess(fullPath, pid);
+    if (policy.Denied()) {
+        CloseHandle(h);
+        if (policyDenied) *policyDenied = true;
+        if (message) *message = PolicyGuard::ThreePartMessage(policy);
+        LogAudit(L"DENY", PolicyGuard::RuleName(policy.ruleId), fullPath, policy.canonical,
+                 L"KillProcess", L"worker");
+        return false;
+    }
+
+    if (IsHardDenyProcessName(name)) {
+        CloseHandle(h);
+        if (policyDenied) *policyDenied = true;
+        if (message) {
+            *message = name + L" 属于系统关键进程，结束它会导致系统蓝屏或立即重启。此规则为内置保护，无法关闭。";
+        }
+        LogAudit(L"DENY", L"CRITICAL-PROC", fullPath, fullPath, L"KillProcess", L"worker");
+        return false;
+    }
+
+    if (!confirmed) {
+        CloseHandle(h);
+        if (message) *message = L"终止进程需要用户确认。";
+        return false;
+    }
+
+    const BOOL ok = TerminateProcess(h, 1);
+    const DWORD e = ok ? ERROR_SUCCESS : GetLastError();
+    if (ok) WaitForSingleObject(h, 3000);
+    CloseHandle(h);
+
+    if (!ok) {
+        LogAudit(L"FAIL", L"KILL-PROC", fullPath, fullPath, L"KillProcess", L"worker");
+        if (message) *message = name + L" 终止失败：" + ErrorWithCode(e);
+        return false;
+    }
+    LogI(L"已终止进程 " + name + L" (PID " + std::to_wstring(pid) + L")");
+    LogAudit(L"ALLOW", L"KILL-PROC", fullPath, fullPath, L"KillProcess", L"worker");
+    if (message) *message = L"已终止 " + name + L" (PID " + std::to_wstring(pid) + L")";
+    return true;
+}
+
 bool LockBreaker::KillProcess(DWORD pid, bool confirmed, std::wstring* message) {
     if (pid == 0 || pid == 4) {
         if (message) *message = L"不能结束内核系统进程。";

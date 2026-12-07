@@ -11,6 +11,7 @@
 
 #include "common/Log.h"
 #include "common/StringUtil.h"
+#include "core/LockBreaker.h"
 #include "core/PathResolver.h"
 #include "core/PolicyGuard.h"
 #include "ipc/PipeClient.h"
@@ -120,11 +121,11 @@ int wmain() {
         TestServer srv;
         Check(srv.Start(), L"worker 建管道（含 SACL ML;;NW;;;ME）并接受连接");
         if (srv.client) {
-            Check(SendRaw(srv.client, json::Dump(MakeHello(1, 3))), L"发送 hello");
+            Check(SendRaw(srv.client, json::Dump(MakeHello(1, kProtocolVersion))), L"发送 hello");
             json::Value ack;
             Check(Recv(srv.client, &ack) && ack.GetBool("ok", false) &&
-                      static_cast<int>(ack.GetNumber("ver", 0)) == 3,
-                  L"握手回包 ver=3");
+                      static_cast<int>(ack.GetNumber("ver", 0)) == kProtocolVersion,
+                  L"握手回包 ver 匹配 kProtocolVersion");
 
             json::Value ping = json::Value::MakeObject();
             ping.Set("id", json::Value::MakeNumber(2));
@@ -209,6 +210,67 @@ int wmain() {
             Check(gotFinal && hasLocked, L"scan 返回 locked / lockedbykernel 状态", seen);
             Check(sawProgress || gotFinal, L"scan 有进度或最终结果");
 
+            // ---------------- 受控单进程 kill 协议测试
+            // a. 拒绝 PID 0 / PID 4 / 自身 PID
+            {
+                auto sendKill = [&](uint64_t id, DWORD pid, const std::wstring& expectImg, bool quiet) {
+                    IpcRequest kr;
+                    kr.id = id;
+                    kr.op = IpcOp::Kill;
+                    kr.pid = pid;
+                    kr.expectedImage = expectImg;
+                    kr.quiet = quiet;
+                    SendRaw(srv.client, EncodeRequest(kr));
+                    json::Value resp;
+                    Recv(srv.client, &resp);
+                    return resp;
+                };
+
+                json::Value r0 = sendKill(40, 0, L"", true);
+                json::Value r4 = sendKill(41, 4, L"", true);
+                json::Value rSelf = sendKill(42, GetCurrentProcessId(), L"", true);
+                Check(static_cast<int>(r0.GetNumber("code", 0)) == kExitPolicyDenied &&
+                          static_cast<int>(r4.GetNumber("code", 0)) == kExitPolicyDenied &&
+                          static_cast<int>(rSelf.GetNumber("code", 0)) == kExitPolicyDenied,
+                      L"kill 拒绝 PID 0 / PID 4 / 自身 PID（code=4）");
+
+                if (lockProc) {
+                    const DWORD lockPid = GetProcessId(lockProc);
+                    const std::wstring makeLockExe = PathResolver::SelfDir() + L"\\MakeLock.exe";
+
+                    // b. 映像路径不匹配（防 PID 复用）必须拒绝且进程保持存活
+                    json::Value rMismatch = sendKill(43, lockPid, L"C:\\Windows\\System32\\notepad.exe", true);
+                    Check(!rMismatch.GetBool("ok", true) &&
+                              WaitForSingleObject(lockProc, 0) == WAIT_TIMEOUT,
+                          L"kill 校验 expectedImage 不匹配时拒绝（防 PID 复用）");
+
+                    // c. quiet 模式下对普通进程也必须要求确认（返回 code=7，不杀进程）
+                    json::Value rQuiet = sendKill(44, lockPid, makeLockExe, true);
+                    Check(static_cast<int>(rQuiet.GetNumber("code", 0)) == kExitNeedConfirm &&
+                              WaitForSingleObject(lockProc, 0) == WAIT_TIMEOUT,
+                          L"kill 在 quiet 模式下返回 kExitNeedConfirm 且不终止进程");
+
+                    // d. fail-closed 保护模式下拒绝 kill
+                    PolicyGuard::TestForceCrcFailure(true);
+                    json::Value rFc = sendKill(45, lockPid, makeLockExe, true);
+                    PolicyGuard::TestForceCrcFailure(false);
+                    PolicyGuard::Init(nullptr);
+                    Check(static_cast<int>(rFc.GetNumber("code", 0)) == kExitPolicyDenied,
+                          L"kill 在 fail-closed 保护模式下被拦截（code=4）");
+
+                    // e. 经确认后 LockBreaker::KillProcessVerified 精准终止 MakeLock 并释放文件锁
+                    std::wstring killMsg;
+                    bool polDenied = false;
+                    const bool killed = LockBreaker::KillProcessVerified(lockPid, makeLockExe, true, &killMsg, &polDenied);
+                    const bool exited = WaitForSingleObject(lockProc, 3000) == WAIT_OBJECT_0;
+                    const bool deleted = DeleteFileW(target.c_str()) != FALSE;
+                    Check(killed && !polDenied && exited && deleted,
+                          L"KillProcessVerified 经确认后精准终止进程并释放文件锁", killMsg);
+                    CloseHandle(lockProc);
+                    lockProc = nullptr;
+                }
+            }
+
             if (lockProc) {
                 TerminateProcess(lockProc, 0);
                 WaitForSingleObject(lockProc, 3000);
@@ -285,7 +347,7 @@ int wmain() {
     {
         TestServer srv;
         if (srv.Start()) {
-            SendRaw(srv.client, json::Dump(MakeHello(1, 3)));
+            SendRaw(srv.client, json::Dump(MakeHello(1, kProtocolVersion)));
             json::Value ack;
             Recv(srv.client, &ack);
 

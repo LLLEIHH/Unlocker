@@ -43,7 +43,7 @@ BL_RULE(BL_002, MATCH_PREFIX, LR"(<Windows>\System32\config\)", DENY, CRIT, "注
 BL_RULE(BL_003, MATCH_EXACT, LR"(<Windows>\System32\ntoskrnl.exe)", DENY, CRIT, "Windows 内核主文件")
 BL_RULE(BL_003, MATCH_EXACT, LR"(<Windows>\System32\ntkrnlmp.exe)", DENY, CRIT, "Windows 内核主文件")
 BL_RULE(BL_003, MATCH_EXACT, LR"(<Windows>\System32\ntkrnlpa.exe)", DENY, CRIT, "Windows 内核主文件")
-BL_RULE(BL_003, MATCH_EXACT, LR"(<Windows>\System32\ntoskrnlmp.exe)", DENY, CRIT, "Windows 内核主文件")
+BL_RULE(BL_003, MATCH_EXACT, LR"(<Windows>\System32\ntkrpamp.exe)", DENY, CRIT, "Windows 内核主文件")
 // 硬件抽象层与代码完整性
 BL_RULE(BL_004, MATCH_EXACT, LR"(<Windows>\System32\hal.dll)", DENY, CRIT, "硬件抽象层，删除后系统无法启动")
 BL_RULE(BL_004, MATCH_EXACT, LR"(<Windows>\System32\ci.dll)", DENY, CRIT, "代码完整性模块")

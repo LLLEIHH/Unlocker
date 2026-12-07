@@ -7,7 +7,9 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write     # gh release create 需要
+  contents: write      # gh release create 需要
+  id-token: write      # actions/attest-build-provenance 需要
+  attestations: write  # 生成 SLSA 构建溯源证明
 
 jobs:
   single:
@@ -63,35 +65,72 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item build-single\Release\Unlocker.exe dist\Unlocker-Single.exe
 
-      - name: 冒烟测试（不依赖 VC++ 运行库）
+      - name: 产物强校验（PE / 静态 CRT / 资源 / CLI 冒烟）
         shell: pwsh
         run: |
-          # dumpbin 只在 Developer Command Prompt 的 PATH 里；找不到就跳过，不让检查本身成为阻塞
-          if (Get-Command dumpbin.exe -ErrorAction SilentlyContinue) {
-            $deps = & dumpbin /dependents dist\Unlocker-Single.exe 2>&1 | Out-String
-            if ($deps -match 'vcruntime|msvcp') {
-              Write-Host "::error::单文件版仍依赖 VC++ 运行库"
-              Write-Host $deps
-              exit 1
-            }
-            Write-Host "依赖检查通过：无 vcruntime / msvcp"
-          } else {
-            Write-Host "::warning::dumpbin 不在 PATH，跳过依赖检查"
+          python tools/verify_release.py dist/Unlocker-Single.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 代码签名（可选：Azure Trusted Signing）
+        if: ${{ secrets.TRUSTED_SIGNING_ENDPOINT != '' && secrets.AZURE_CLIENT_ID != '' }}
+        uses: azure/trusted-signing-action@v0.5.8
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.TRUSTED_SIGNING_CERT_PROFILE }}
+          files-folder: dist
+          files-folder-filter: Unlocker-Single.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: 代码签名（可选：PFX 证书 + signtool）
+        if: ${{ secrets.TRUSTED_SIGNING_ENDPOINT == '' && secrets.CODESIGN_PFX_BASE64 != '' }}
+        shell: pwsh
+        env:
+          CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
+          CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
+        run: |
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+                      Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            Write-Host "::error::未找到 signtool.exe"
+            exit 1
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CODESIGN_PFX_BASE64))
+            & $signtool sign /f $pfxPath /p $env:CODESIGN_PFX_PASSWORD /fd SHA256 `
+              /tr http://timestamp.digicert.com /td SHA256 dist\Unlocker-Single.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $signtool verify /pa /v dist\Unlocker-Single.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
           }
 
-          # GUI 子系统的 exe 用 & 调用不会等待，拿不到退出码；Start-Process -Wait 才可靠
-          $p = Start-Process -FilePath "dist\Unlocker-Single.exe" -ArgumentList "--version" `
-                             -NoNewWindow -Wait -PassThru
-          if ($p.ExitCode -ne 0) {
-            Write-Host "::error::--version 退出码 $($p.ExitCode)"
-            exit $p.ExitCode
-          }
+      - name: 生成 SHA256 校验和
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path dist\Unlocker-Single.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  Unlocker-Single.exe" | Set-Content -Path dist\SHA256SUMS.txt -Encoding ASCII
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: 生成构建溯源证明（SLSA Attestation）
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/Unlocker-Single.exe
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
           name: unlocker-single
-          path: dist/Unlocker-Single.exe
+          path: |
+            dist/Unlocker-Single.exe
+            dist/SHA256SUMS.txt
           if-no-files-found: error
 
       - name: 发布 Release（仅标签触发）
@@ -103,5 +142,6 @@ jobs:
           $tag = "${{ github.ref_name }}"
           gh release create $tag `
             "dist/Unlocker-Single.exe" `
+            "dist/SHA256SUMS.txt" `
             --title "Unlocker $tag" `
             --generate-notes

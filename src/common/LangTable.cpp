@@ -106,7 +106,7 @@ const wchar_t* const kStrings[static_cast<int>(Str::Count)][static_cast<int>(Lan
     /* OccupancyUnknown      */ { L"未知", L"未知", L"未知", L"未知", L"Unknown" },
     /* ExplainFree           */ { L"没有进程占用，可直接操作", L"沒有處理程序佔用，可直接操作", L"沒有處理程序佔用，可直接操作", L"沒有處理程序佔用，可直接操作", L"No process is using it; you can act on it directly" },
     /* ExplainOpen           */ { L"有进程打开了它，但允许删除", L"有處理程序開啟了它，但允許刪除", L"有處理程序開啟了它，但允許刪除", L"有處理程序開啟了它，但允許刪除", L"A process has it open, but deletion is allowed" },
-    /* ExplainLocked         */ { L"有进程不允许删除，需要先释放句柄", L"有處理程序不允許刪除，需要先釋放控制代碼", L"有處理程序不允許刪除，需要先釋放控制代碼", L"有處理程序不允許刪除，需要先釋放控制代碼", L"A process blocks deletion; the handle must be released first" },
+    /* ExplainLocked         */ { L"有进程不允许删除，需先释放句柄（强关句柄可能导致目标程序未保存数据丢失或异常）", L"有處理程序不允許刪除，需先釋放控制代碼（強制關閉可能導致目標程式未儲存資料遺失或異常）", L"有處理程序不允許刪除，需先釋放控制代碼（強制關閉可能導致目標程式未儲存資料遺失或異常）", L"有處理程序不允許刪除，需先釋放控制代碼（強制關閉可能導致目標程式未儲存資料遺失或異常）", L"A process blocks deletion; releasing handles may cause unsaved data loss or instability in that app" },
     /* ExplainMapped         */ { L"映像已被映射到进程，关闭句柄无效，只能结束进程或重启后删除", L"映像已對應到處理程序，關閉控制代碼無效，只能結束處理程序或重新啟動後刪除", L"映像已對應到處理程序，關閉控制代碼無效，只能結束處理程序或重新啟動後刪除", L"映像已對應到處理程序，關閉控制代碼無效，只能結束處理程序或重新啟動後刪除", L"The image is mapped into a process; closing handles won't help, end the process or delete after reboot" },
     /* ExplainDenied         */ { L"权限或 ACL 问题，不是占用，需要管理员权限", L"權限或 ACL 問題，不是佔用，需要系統管理員權限", L"權限或 ACL 問題，不是佔用，需要系統管理員權限", L"權限或 ACL 問題，不是佔用，需要系統管理員權限", L"Access/ACL problem rather than a lock; administrator rights required" },
     /* ExplainKernelLock     */ { L"未找到持有进程，可能由安全软件或文件系统驱动锁定", L"找不到持有處理程序，可能由安全軟體或檔案系統驅動程式鎖定", L"找不到持有處理程序，可能由保安軟件或檔案系統驅動程式鎖定", L"找不到持有處理程序，可能由保安軟件或檔案系統驅動程式鎖定", L"No owner process found; likely locked by security software or a file system driver" },
@@ -135,6 +135,15 @@ const wchar_t* const kStrings[static_cast<int>(Str::Count)][static_cast<int>(Lan
     /* ErrUnknown            */ { L"未知错误", L"未知錯誤", L"未知錯誤", L"未知錯誤", L"Unknown error" },
     /* ErrElevationCancelled */ { L"已取消提权，无法执行操作", L"已取消提高權限，無法執行操作", L"已取消提升權限，無法執行操作", L"已取消提升權限，無法執行操作", L"Elevation was cancelled" },
     /* ErrWithCodeFmt        */ { L"%s（%s）", L"%s（%s）", L"%s（%s）", L"%s（%s）", L"%s (%s)" },
+    /* MenuLocateProc        */ { L"定位进程文件", L"在檔案總管中顯示", L"在檔案總管中顯示", L"在檔案總管中顯示", L"Open file location" },
+    /* MenuCopyPath          */ { L"复制进程路径", L"複製處理程序路徑", L"複製處理程序路徑", L"複製處理程序路徑", L"Copy process path" },
+    /* MenuCopyPid           */ { L"复制 PID", L"複製 PID", L"複製 PID", L"複製 PID", L"Copy PID" },
+    /* MenuKillProc          */ { L"结束该进程…", L"結束此處理程序…", L"結束此處理程序…", L"結束此處理程序…", L"End this process…" },
+    /* StatusKillDone        */ { L"已结束占用进程", L"已結束佔用處理程序", L"已結束佔用處理程序", L"已結束佔用處理程序", L"Process terminated" },
+    /* StatusKillFailed      */ { L"结束进程未完成", L"結束處理程序未完成", L"結束處理程序未完成", L"結束處理程序未完成", L"Could not end process" },
+    /* KillConfirmReason     */ { L"将强制终止该进程，未保存的数据会丢失。", L"將強制終止此處理程序，未儲存的資料將會遺失。", L"將強制終止此處理程序，未儲存的資料將會遺失。", L"將強制終止此處理程序，未儲存的資料將會遺失。", L"This will forcibly terminate the process; unsaved data will be lost." },
+    /* KillHighRiskWarning   */ { L"该进程承载系统服务或桌面外壳，强制终止可能导致服务中断或桌面重启。", L"此處理程序承載系統服務或桌面介面，強制終止可能導致服務中斷或桌面重新啟動。", L"此處理程序承載系統服務或桌面介面，強制終止可能導致服務中斷或桌面重新啟動。", L"此處理程序承載系統服務或桌面介面，強制終止可能導致服務中斷或桌面重新啟動。", L"This process hosts system services or the desktop shell; terminating it may disrupt services or restart Explorer." },
+    /* DlgKillCancelled      */ { L"已取消结束进程。", L"已取消結束處理程序。", L"已取消結束處理程序。", L"已取消結束處理程序。", L"Process termination was cancelled." },
 };
 
 }  // namespace

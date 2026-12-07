@@ -13,6 +13,7 @@
 #include "core/FileOps.h"
 #include "core/PathResolver.h"
 #include "core/PolicyGuard.h"
+#include "core/rules/BlacklistTable.h"
 
 using namespace ul;
 
@@ -78,6 +79,28 @@ int wmain() {
     std::wstring err;
     bool inited = PolicyGuard::Init(&err);
     Check(inited, L"PolicyGuard::Init", err);
+
+    // 规则表自身防重复项（防止编辑 Blacklist.def 时手滑重复）
+    {
+        bool hasDup = false;
+        std::wstring dupDetail;
+        for (size_t i = 0; i < kRuleCount && !hasDup; ++i) {
+            for (size_t j = i + 1; j < kRuleCount; ++j) {
+                if (kRules[i].id == kRules[j].id &&
+                    kRules[i].type == kRules[j].type &&
+                    IEquals(kRules[i].pattern, kRules[j].pattern)) {
+                    hasDup = true;
+                    dupDetail = std::wstring(kRules[i].pattern);
+                    break;
+                }
+            }
+        }
+        Check(!hasDup, L"Blacklist.def 无重复规则行", dupDetail);
+    }
+
+    // BL-003 全部内核映像覆盖（含 PAE 多核 ntkrpamp.exe）
+    ExpectVerdict(L"C:\\Windows\\System32\\ntkrpamp.exe", Verdict::Deny, L"BL-003",
+                  L"BL-003 ntkrpamp.exe -> Deny BL-003");
 
     // T17 直接命中硬禁
     ExpectVerdict(L"C:\\Windows\\System32\\drivers\\etc\\hosts", Verdict::Deny, L"BL-001",

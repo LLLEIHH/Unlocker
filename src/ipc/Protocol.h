@@ -13,7 +13,7 @@
 
 namespace ul {
 
-constexpr int    kProtocolVersion = 3;
+constexpr int    kProtocolVersion = 4;
 constexpr size_t kMaxMessageBytes = 16u * 1024 * 1024;   // 单条消息 > 16MB 直接拒绝
 constexpr DWORD  kDefaultIoTimeoutMs = 30000;
 
@@ -28,6 +28,7 @@ enum class IpcOp {
     Move,
     Copy,
     Reboot,
+    Kill,
     Cancel,
     Shutdown,
 };
@@ -48,7 +49,9 @@ struct IpcRequest {
     uint64_t                 id    = 0;
     IpcOp                    op    = IpcOp::Ping;
     std::vector<std::wstring> items;
-    std::wstring             arg;       // rename 的新名 / move、copy 的目标目录
+    std::wstring             arg;           // rename 的新名 / move、copy 的目标目录
+    DWORD                    pid    = 0;    // kill 的目标进程 PID
+    std::wstring             expectedImage; // kill 时防 PID 复用的预期映像路径
     bool                     force  = false;
     bool                     reboot = false;
     bool                     quiet  = false;

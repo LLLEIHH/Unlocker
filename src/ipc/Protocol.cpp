@@ -78,6 +78,7 @@ const char* OpName(IpcOp op) {
         case IpcOp::Move:     return "move";
         case IpcOp::Copy:     return "copy";
         case IpcOp::Reboot:   return "reboot";
+        case IpcOp::Kill:     return "kill";
         case IpcOp::Cancel:   return "cancel";
         case IpcOp::Shutdown: return "shutdown";
         default:              return "invalid";
@@ -95,6 +96,7 @@ IpcOp ParseOp(const std::string& name) {
     if (name == "move")     return IpcOp::Move;
     if (name == "copy")     return IpcOp::Copy;
     if (name == "reboot")   return IpcOp::Reboot;
+    if (name == "kill")     return IpcOp::Kill;
     if (name == "cancel")   return IpcOp::Cancel;
     if (name == "shutdown") return IpcOp::Shutdown;
     return IpcOp::Invalid;
@@ -108,6 +110,7 @@ bool IsDangerousOp(IpcOp op) {
         case IpcOp::Move:
         case IpcOp::Copy:
         case IpcOp::Reboot:
+        case IpcOp::Kill:
             return true;
         default:
             return false;
@@ -127,6 +130,10 @@ std::string EncodeRequest(const IpcRequest& req) {
     }
     root.Set("items", std::move(items));
     if (!req.arg.empty()) root.Set("arg", json::Value::MakeString(WideToUtf8(req.arg)));
+    if (req.pid != 0) root.Set("pid", json::Value::MakeNumber(static_cast<double>(req.pid)));
+    if (!req.expectedImage.empty()) {
+        root.Set("expectedImage", json::Value::MakeString(WideToUtf8(req.expectedImage)));
+    }
     if (req.force)  root.Set("force", json::Value::MakeBool(true));
     if (req.reboot) root.Set("reboot", json::Value::MakeBool(true));
     if (req.quiet)  root.Set("quiet", json::Value::MakeBool(true));
@@ -151,7 +158,10 @@ bool DecodeRequest(const std::string& text, IpcRequest* req, std::string* err) {
     req->force = root.GetBool("force", false);
     req->reboot = root.GetBool("reboot", false);
     req->quiet = root.GetBool("quiet", false);
-    req->arg   = Utf8ToUtf16(root.GetString("arg"));
+    req->arg           = Utf8ToUtf16(root.GetString("arg"));
+    const double pidNum = root.GetNumber("pid", 0);
+    req->pid           = (pidNum > 0 && pidNum <= 4294967295.0) ? static_cast<DWORD>(pidNum) : 0;
+    req->expectedImage = Utf8ToUtf16(root.GetString("expectedImage"));
     const std::string caller = root.GetString("caller");
     if (!caller.empty()) req->caller = caller;
 
