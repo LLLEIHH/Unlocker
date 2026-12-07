@@ -21,6 +21,9 @@ jobs:
       # —— 会被判成重复定义、整个工作流直接判无效（"failed to parse workflow"）。
       HTTP_PROXY: ''
       HTTPS_PROXY: ''
+      # GitHub Actions 不允许在 step.if 中直接引用 secrets，这里只导出布尔标志给 step.if 判断
+      HAS_TRUSTED_SIGNING: ${{ secrets.TRUSTED_SIGNING_ENDPOINT != '' && secrets.AZURE_CLIENT_ID != '' }}
+      HAS_PFX_SIGNING: ${{ secrets.CODESIGN_PFX_BASE64 != '' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -72,7 +75,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: 代码签名（可选：Azure Trusted Signing）
-        if: ${{ secrets.TRUSTED_SIGNING_ENDPOINT != '' && secrets.AZURE_CLIENT_ID != '' }}
+        if: env.HAS_TRUSTED_SIGNING == 'true'
         uses: azure/trusted-signing-action@v0.5.8
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -88,7 +91,7 @@ jobs:
           timestamp-digest: SHA256
 
       - name: 代码签名（可选：PFX 证书 + signtool）
-        if: ${{ secrets.TRUSTED_SIGNING_ENDPOINT == '' && secrets.CODESIGN_PFX_BASE64 != '' }}
+        if: env.HAS_TRUSTED_SIGNING != 'true' && env.HAS_PFX_SIGNING == 'true'
         shell: pwsh
         env:
           CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
