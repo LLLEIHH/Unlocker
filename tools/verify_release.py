@@ -172,14 +172,28 @@ class PeFile:
 def run_smoke(exe: str) -> List[str]:
     errors: List[str] = []
 
-    p_ver = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=15)
+    p_ver = subprocess.run(
+        [exe, "--version"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
     ver_out = (p_ver.stdout or "").strip()
     if p_ver.returncode != 0 or not re.search(r"Unlocker\s+v\d+\.\d+.*protocol\s+v\d+", ver_out):
         errors.append(f"--version 异常: rc={p_ver.returncode}, stdout={ver_out!r}")
     else:
         print(f"  [OK] --version -> {ver_out}")
 
-    p_wrk = subprocess.run([exe, "--worker"], capture_output=True, text=True, timeout=15)
+    p_wrk = subprocess.run(
+        [exe, "--worker"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
     if p_wrk.returncode != 2:
         errors.append(f"--worker 无参数期望退出码 2，实际 {p_wrk.returncode}")
     else:
@@ -189,6 +203,8 @@ def run_smoke(exe: str) -> List[str]:
         [exe, "/d", "--quiet", "--json", r"C:\Windows\System32"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
     )
     bl_out = (p_bl.stdout or "").strip()
@@ -208,6 +224,10 @@ def run_smoke(exe: str) -> List[str]:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="校验 Unlocker 发布产物 PE/静态 CRT/资源/CLI 冒烟")
     ap.add_argument("exe", help="待校验的 exe 路径")
     ap.add_argument("--allow-dynamic-crt", action="store_true", help="允许动态 VC++ 运行库（常规构建）")
