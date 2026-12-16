@@ -141,20 +141,20 @@ void StartLocalScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstri
 }
 
 void StartDeepScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstring>>& targets,
-                   uint64_t gen) {
+                   uint64_t gen, bool allowSpawn) {
     if (targets.empty()) return;
     ReapScanThreads(app);
     const bool alreadyElevated = app.elevated;
-    PostStatus(app, alreadyElevated ? T(Str::StatusScanning) : T(Str::StatusDeepRequest));
+    PostStatus(app, (alreadyElevated || !allowSpawn) ? T(Str::StatusScanning) : T(Str::StatusDeepRequest));
 
     auto doneFlag = std::make_shared<std::atomic<bool>>(false);
-    auto t = std::thread([&app, targets, gen, alreadyElevated, doneFlag] {
-        if (alreadyElevated) {
+    auto t = std::thread([&app, targets, gen, alreadyElevated, allowSpawn, doneFlag] {
+        auto runLocalFallback = [&](bool elevatedMode) {
             std::vector<std::wstring> rawPaths;
             rawPaths.reserve(targets.size());
             for (const auto& kv : targets) rawPaths.push_back(kv.second);
             auto reports = HandleScanner::ScanBatch(
-                rawPaths, ScanOptions{ true, true },
+                rawPaths, ScanOptions{ elevatedMode, true },
                 [&app](const std::wstring&, int cur, int tot) {
                     if (tot > 0) PostStatus(app, Tf(Str::StatusDeepProgress, cur, tot));
                 },
@@ -169,20 +169,42 @@ void StartDeepScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstrin
                 if (!pol.canonical.empty()) it.canonical = pol.canonical;
                 PostScanItem(app, it.id, gen, it, it.state == OccupancyState::NotFound, true);
             }
-            PostStatus(app, T(Str::StatusDeepDone));
+            PostStatus(app, elevatedMode ? T(Str::StatusDeepDone) : T(Str::StatusScanDone));
             if (HWND target = app.hwnd.load(std::memory_order_acquire);
                 target && !app.shuttingDown.load(std::memory_order_acquire)) {
                 PostMessageW(target, WM_APP_SCAN_DONE, 0, 0);
             }
+        };
+
+        if (alreadyElevated) {
+            runLocalFallback(true);
+            doneFlag->store(true, std::memory_order_release);
+            return;
+        }
+
+        if (app.shuttingDown.load(std::memory_order_acquire)) {
             doneFlag->store(true, std::memory_order_release);
             return;
         }
 
         std::lock_guard<std::mutex> lk(app.workerMutex);
         std::wstring err;
-        if (!app.worker.EnsureStarted(&err)) {
-            PostStatus(app, err);
-            PostOwned(app, WM_APP_OP_DONE, 2, new OpDone{ false, kExitNeedElevation, err, L"" });
+        if (allowSpawn) {
+            if (!app.worker.EnsureStarted(&err)) {
+                if (!app.shuttingDown.load(std::memory_order_acquire)) {
+                    PostStatus(app, err);
+                    PostOwned(app, WM_APP_OP_DONE, 2, new OpDone{ false, kExitNeedElevation, err, L"" });
+                }
+                doneFlag->store(true, std::memory_order_release);
+                return;
+            }
+        } else if (!app.worker.ReadyAndAlive()) {
+            // 仅复用已有 worker 的刷新模式：若 worker 恰好刚退出，静默回落到本地浅扫而不弹 UAC
+            runLocalFallback(false);
+            doneFlag->store(true, std::memory_order_release);
+            return;
+        }
+        if (app.shuttingDown.load(std::memory_order_acquire)) {
             doneFlag->store(true, std::memory_order_release);
             return;
         }
@@ -190,6 +212,7 @@ void StartDeepScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstrin
         IpcRequest req;
         req.op = IpcOp::Scan;
         req.caller = "GUI";
+        req.lang = Utf16ToUtf8(LangTag(GetLang()));
         for (const auto& kv : targets) req.items.push_back(kv.second);
 
         json::Value result;
@@ -202,11 +225,18 @@ void StartDeepScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstrin
             }
             result = v;
             got = true;
-        }, &err, 300000);
+        }, &err, 300000, allowSpawn);
 
         if (!ok || !got) {
-            PostStatus(app, err.empty() ? T(Str::StatusDeepFailed) : err);
-            PostOwned(app, WM_APP_OP_DONE, 2, new OpDone{ false, kExitUnlockFailed, err, L"" });
+            if (!allowSpawn) {
+                runLocalFallback(false);
+                doneFlag->store(true, std::memory_order_release);
+                return;
+            }
+            if (!app.shuttingDown.load(std::memory_order_acquire)) {
+                PostStatus(app, err.empty() ? T(Str::StatusDeepFailed) : err);
+                PostOwned(app, WM_APP_OP_DONE, 2, new OpDone{ false, kExitUnlockFailed, err, L"" });
+            }
             doneFlag->store(true, std::memory_order_release);
             return;
         }
@@ -357,6 +387,7 @@ void AddPaths(UiApp& app, const UiViewHooks& view, const std::vector<std::wstrin
 }
 
 void RescanAll(UiApp& app, const UiViewHooks& view) {
+    if (app.busy) return;
     const uint64_t gen = app.nextScanGen++;
     std::vector<std::pair<uint64_t, std::wstring>> targets;
     for (auto& it : app.items) {
@@ -370,6 +401,16 @@ void RescanAll(UiApp& app, const UiViewHooks& view) {
     if (view.refreshFiles) view.refreshFiles();
     if (view.refreshProcs) view.refreshProcs();
     if (targets.empty()) return;
+
+    // 已授权且存活的提权 worker 直接复用深扫刷新，避免操作完成或手动重新扫描后高权限占用信息被浅扫冲掉
+    if (!app.elevated && app.worker.ReadyAndAlive()) {
+        app.busy = true;
+        if (view.updateButtons) view.updateButtons();
+        SetStatus(app, T(Str::StatusRescanning));
+        StartDeepScan(app, targets, gen, /*allowSpawn=*/false);
+        return;
+    }
+
     SetStatus(app, T(Str::StatusRescanning));
     StartLocalScan(app, targets, gen);
 }
@@ -411,19 +452,18 @@ void StartOpForPaths(UiApp& app, const UiViewHooks& view, IpcOp op, const std::w
     if (app.opThread.joinable()) app.opThread.join();
     app.opThread = std::thread([&app, op, arg, paths, force, alreadyElevated] {
         if (alreadyElevated) {
+            if (app.shuttingDown.load(std::memory_order_acquire)) return;
+
             ApplyOptions opts;
             opts.force       = force;
             opts.allowReboot = (op == IpcOp::Reboot);
             opts.quiet       = false;
             opts.elevated    = true;
             opts.caller      = L"GUI";
+            opts.cancel      = &app.shuttingDown;
 
-            ConfirmFn confirm = [](const ConfirmRequest& cr) -> bool {
-                std::wstring text = L"此操作需要管理员权限的再次确认。\r\n\r\n命中规则：" +
-                                    cr.rule + L"\r\n原因：" + cr.reason + L"\r\n\r\n将影响 " +
-                                    std::to_wstring(cr.paths.size()) + L" 个对象。确认继续吗？";
-                return MessageBoxW(nullptr, text.c_str(), L"Unlocker · 需要确认",
-                                   MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_DEFBUTTON2) == IDYES;
+            ConfirmFn confirm = [&app](const ConfirmRequest& cr) -> bool {
+                return proto::ShowInteractiveConfirmDialog(cr, &app.shuttingDown);
             };
 
             BatchResult batch;
@@ -437,9 +477,11 @@ void StartOpForPaths(UiApp& app, const UiViewHooks& view, IpcOp op, const std::w
                 default:            break;
             }
 
+            if (app.shuttingDown.load(std::memory_order_acquire)) return;
+
             auto* done = new OpDone{};
             done->ok = (batch.failCount == 0 && batch.skipCount == 0);
-            done->exitCode = done->ok ? (batch.anyReboot ? kExitRebootRequired : kExitOk) : kExitUnlockFailed;
+            done->exitCode = proto::ExitCodeFromBatch(batch);
             done->summary = Tf(Str::OpSummary, batch.okCount, batch.failCount, batch.skipCount);
             if (batch.anyReboot) done->summary += T(Str::OpRebootNote);
 
@@ -456,12 +498,17 @@ void StartOpForPaths(UiApp& app, const UiViewHooks& view, IpcOp op, const std::w
             return;
         }
 
+        if (app.shuttingDown.load(std::memory_order_acquire)) return;
+
         std::lock_guard<std::mutex> lk(app.workerMutex);
         std::wstring err;
         if (!app.worker.EnsureStarted(&err)) {
-            PostOwned(app, WM_APP_OP_DONE, 1, new OpDone{ false, kExitNeedElevation, err, L"" });
+            if (!app.shuttingDown.load(std::memory_order_acquire)) {
+                PostOwned(app, WM_APP_OP_DONE, 1, new OpDone{ false, kExitNeedElevation, err, L"" });
+            }
             return;
         }
+        if (app.shuttingDown.load(std::memory_order_acquire)) return;
 
         IpcRequest req;
         req.op = op;
@@ -469,6 +516,7 @@ void StartOpForPaths(UiApp& app, const UiViewHooks& view, IpcOp op, const std::w
         req.arg = arg;
         req.force = force;
         req.caller = "GUI";
+        req.lang = Utf16ToUtf8(LangTag(GetLang()));
 
         json::Value result;
         bool got = false;
@@ -554,7 +602,7 @@ void ShowDeniedTargetsDialog(HWND hwnd, IpcOp op, const std::vector<const UiItem
         }
     }
     if (deniedItems.size() > shown) {
-        text += L"\n…（另有 " + std::to_wstring(deniedItems.size() - shown) + L" 项被拦截）";
+        text += L"\n" + Tf(Str::DlgDeniedMore, deniedItems.size() - shown);
     }
     text += L"\n";
     text += T(Str::DlgDeniedFooter);
@@ -608,12 +656,15 @@ void StartKillProcess(UiApp& app, const UiViewHooks& view, const UiOwner& owner,
     if (app.opThread.joinable()) app.opThread.join();
     app.opThread = std::thread([&app, owner, relatedPaths, alreadyElevated] {
         if (alreadyElevated) {
+            if (app.shuttingDown.load(std::memory_order_acquire)) return;
             KillCheckResult chk = LockBreaker::InspectProcessForKill(owner.pid, owner.fullPath);
             if (!chk.allowed) {
-                PostOwned(app, WM_APP_OP_DONE, 1, new OpDone{
-                    false, chk.policyDenied ? kExitPolicyDenied : kExitUnlockFailed,
-                    T(Str::StatusKillFailed), chk.message
-                });
+                if (!app.shuttingDown.load(std::memory_order_acquire)) {
+                    PostOwned(app, WM_APP_OP_DONE, 1, new OpDone{
+                        false, chk.policyDenied ? kExitPolicyDenied : kExitUnlockFailed,
+                        T(Str::StatusKillFailed), chk.message
+                    });
+                }
                 return;
             }
 
@@ -625,8 +676,10 @@ void StartKillProcess(UiApp& app, const UiViewHooks& view, const UiOwner& owner,
                 prompt += L"\r\n";
                 for (size_t i = 0; i < shown; ++i) prompt += L"\r\n  " + relatedPaths[i];
             }
-            const int ans = MessageBoxW(nullptr, prompt.c_str(), L"Unlocker · 需要确认",
+            if (app.shuttingDown.load(std::memory_order_acquire)) return;
+            const int ans = MessageBoxW(nullptr, prompt.c_str(), T(Str::ConfirmDlgTitle),
                                         MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND | MB_DEFBUTTON2);
+            if (app.shuttingDown.load(std::memory_order_acquire)) return;
             if (ans != IDYES) {
                 PostOwned(app, WM_APP_OP_DONE, 1, new OpDone{
                     false, kExitNeedConfirm, T(Str::DlgKillCancelled), L""
@@ -637,21 +690,28 @@ void StartKillProcess(UiApp& app, const UiViewHooks& view, const UiOwner& owner,
             std::wstring msg;
             bool polDenied = false;
             const bool ok = LockBreaker::KillProcessVerified(owner.pid, chk.fullPath, true, &msg, &polDenied);
-            PostOwned(app, WM_APP_OP_DONE, 1, new OpDone{
-                ok,
-                ok ? kExitOk : (polDenied ? kExitPolicyDenied : kExitUnlockFailed),
-                ok ? (msg.empty() ? std::wstring(T(Str::StatusKillDone)) : msg) : T(Str::StatusKillFailed),
-                ok ? L"" : msg
-            });
+            if (!app.shuttingDown.load(std::memory_order_acquire)) {
+                PostOwned(app, WM_APP_OP_DONE, 1, new OpDone{
+                    ok,
+                    ok ? kExitOk : (polDenied ? kExitPolicyDenied : kExitUnlockFailed),
+                    ok ? (msg.empty() ? std::wstring(T(Str::StatusKillDone)) : msg) : T(Str::StatusKillFailed),
+                    ok ? L"" : msg
+                });
+            }
             return;
         }
+
+        if (app.shuttingDown.load(std::memory_order_acquire)) return;
 
         std::lock_guard<std::mutex> lk(app.workerMutex);
         std::wstring err;
         if (!app.worker.EnsureStarted(&err)) {
-            PostOwned(app, WM_APP_OP_DONE, 1, new OpDone{ false, kExitNeedElevation, err, L"" });
+            if (!app.shuttingDown.load(std::memory_order_acquire)) {
+                PostOwned(app, WM_APP_OP_DONE, 1, new OpDone{ false, kExitNeedElevation, err, L"" });
+            }
             return;
         }
+        if (app.shuttingDown.load(std::memory_order_acquire)) return;
 
         IpcRequest req;
         req.op = IpcOp::Kill;
@@ -659,6 +719,7 @@ void StartKillProcess(UiApp& app, const UiViewHooks& view, const UiOwner& owner,
         req.expectedImage = owner.fullPath;
         req.items = relatedPaths;
         req.caller = "GUI";
+        req.lang = Utf16ToUtf8(LangTag(GetLang()));
 
         json::Value result;
         bool got = false;

@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "common/ErrorMap.h"
 #include "common/Lang.h"
 #include "common/Log.h"
 #include "common/StringUtil.h"
@@ -14,6 +15,7 @@
 #include "core/LockBreaker.h"
 #include "core/PathResolver.h"
 #include "core/PolicyGuard.h"
+#include "core/RebootScheduler.h"
 #include "core/rules/BlacklistTable.h"
 
 using namespace ul;
@@ -111,11 +113,35 @@ int wmain() {
     ExpectVerdict(L"C:\\Windows\\System32\\..\\System32\\ntoskrnl.exe", Verdict::Deny, L"BL-003",
                   L"T18 .. 相对穿越 -> Deny BL-003");
 
-    // T19 NT 前缀 + 大小写
+    // T19 NT 前缀 + 大小写 + \\.\ / GLOBALROOT / ADS 绕过防护
     ExpectVerdict(L"\\\\?\\C:\\WINDOWS\\system32\\NTOSKRNL.EXE", Verdict::Deny, L"BL-003",
                   L"T19 \\\\?\\ + 大小写 -> Deny BL-003");
     ExpectVerdict(L"\\??\\C:\\Windows\\System32\\ntoskrnl.exe", Verdict::Deny, L"BL-003",
                   L"T19 \\??\\ 前缀 -> Deny BL-003");
+    ExpectVerdict(L"\\\\.\\C:\\pagefile.sys", Verdict::Deny, L"BL-008",
+                  L"\\\\.\\C:\\pagefile.sys 设备前缀 -> Deny BL-008");
+    ExpectVerdict(L"\\\\.\\C:\\Windows\\System32\\config\\SYSTEM", Verdict::Deny, L"BL-002",
+                  L"\\\\.\\C:\\Windows\\System32\\config\\SYSTEM -> Deny BL-002");
+    ExpectVerdict(L"\\\\.\\C:", Verdict::Deny, L"BL-007",
+                  L"\\\\.\\C: 卷设备根 -> Deny BL-007");
+    {
+        const std::wstring devSys = PathResolver::DosToDevice(L"C:\\Windows\\System32\\config\\SYSTEM");
+        if (!devSys.empty()) {
+            ExpectVerdict(L"\\\\?\\GLOBALROOT" + devSys, Verdict::Deny, L"BL-002",
+                          L"\\\\?\\GLOBALROOT\\Device\\...\\config\\SYSTEM -> Deny BL-002");
+        }
+    }
+    ExpectVerdict(L"C:\\Windows\\System32\\ntoskrnl.exe::$DATA", Verdict::Deny, L"BL-003",
+                  L"NTFS ADS ntoskrnl.exe::$DATA -> Deny BL-003");
+    ExpectVerdict(L"C:\\Windows\\System32\\ntoskrnl.exe:evil_ads", Verdict::Deny, L"BL-003",
+                  L"NTFS ADS ntoskrnl.exe:evil_ads -> Deny BL-003");
+    ExpectVerdict(L"C:\\pagefile.sys::$DATA", Verdict::Deny, L"BL-008",
+                  L"NTFS ADS 独占文件 pagefile.sys::$DATA -> Deny BL-008");
+    {
+        PolicyResult rAdsDst = PolicyGuard::EvaluateDestination(L"C:\\Windows\\System32\\ntoskrnl.exe:ads");
+        Check(rAdsDst.Denied() && PolicyGuard::RuleName(rAdsDst.ruleId) == L"BL-003",
+              L"EvaluateDestination 拦截向核心文件写 ADS -> Deny BL-003", Describe(rAdsDst));
+    }
 
     // T20 8.3 短名
     ExpectVerdict(L"C:\\PROGRA~1", Verdict::Confirm, L"BL-017",
@@ -315,6 +341,34 @@ int wmain() {
         Check(r1.failCount == 1 && r1.items.front().code == ERROR_INVALID_NAME,
               L"FileOps::Rename 拦截含 / 的路径穿越新名");
 
+        BatchResult rCon = FileOps::Rename(plain, L"CON.txt", opts, nullptr);
+        BatchResult rNul = FileOps::Rename(plain, L"nul", opts, nullptr);
+        BatchResult rCom = FileOps::Rename(plain, L"COM1.log", opts, nullptr);
+        BatchResult rDot = FileOps::Rename(plain, L"badname.", opts, nullptr);
+        BatchResult rSpc = FileOps::Rename(plain, L"badname ", opts, nullptr);
+        Check(rCon.failCount == 1 && rCon.items.front().code == ERROR_INVALID_NAME &&
+                  rNul.failCount == 1 && rNul.items.front().code == ERROR_INVALID_NAME &&
+                  rCom.failCount == 1 && rCom.items.front().code == ERROR_INVALID_NAME &&
+                  rDot.failCount == 1 && rDot.items.front().code == ERROR_INVALID_NAME &&
+                  rSpc.failCount == 1 && rSpc.items.front().code == ERROR_INVALID_NAME,
+              L"FileOps::Rename 拦截设备保留名（CON/NUL/COM1）与末尾空格/小数点");
+
+        DWORD rbErr = 0;
+        const bool crossVolScheduled =
+            RebootScheduler::ScheduleMove(L"C:\\_ul_test_cross_a.tmp", L"Z:\\_ul_test_cross_b.tmp", &rbErr);
+        Check(!crossVolScheduled && rbErr == ERROR_NOT_SAME_DEVICE,
+              L"RebootScheduler::ScheduleMove 拒绝跨卷排队重启（ERROR_NOT_SAME_DEVICE）");
+
+        ApplyOptions rbOpts;
+        rbOpts.quiet = false;
+        rbOpts.allowReboot = true;
+        BatchResult rMissing = FileOps::Delete(
+            {root + L"\\definitely_missing_99999.tmp"}, rbOpts,
+            [](const ConfirmRequest&) { return true; });
+        Check(rMissing.failCount == 1 && !rMissing.anyReboot &&
+                  !rMissing.items.empty() && rMissing.items.front().code == ERROR_FILE_NOT_FOUND,
+              L"FileOps::Delete 不存在的文件不误排重启队列");
+
         BatchResult r2 = FileOps::Copy({plain}, L"C:\\Windows\\System32\\drivers", opts, nullptr);
         Check(r2.skipCount == 1 && r2.items.front().policyDenied,
               L"FileOps::Copy 目标为受保护目录时被黑名单拒绝");
@@ -411,6 +465,139 @@ int wmain() {
         PolicyGuard::Init(nullptr);
         Check(!closed && ce == ERROR_ACCESS_DENIED,
               L"CloseRemoteHandle 在 fail-closed 下直接拒绝（ERROR_ACCESS_DENIED）");
+    }
+
+    // 显式 Allow 目录（C:\Windows\Temp）中的联接点指向 Program Files 时，不得压过真身的 Confirm
+    {
+        const std::wstring tempJunc = L"C:\\Windows\\Temp\\UnlockerPolicyTestJunc";
+        RemoveDirectoryW(tempJunc.c_str());
+        const std::wstring jcmd = L"cmd.exe /c mklink /J \"" + tempJunc + L"\" \"C:\\Program Files\" >nul 2>&1";
+        _wsystem(jcmd.c_str());
+        const DWORD ja = GetFileAttributesW(tempJunc.c_str());
+        if (ja != INVALID_FILE_ATTRIBUTES && (ja & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            PolicyResult rj = PolicyGuard::Evaluate(tempJunc);
+            Check(rj.NeedsConfirm() && PolicyGuard::RuleName(rj.ruleId) == L"BL-017",
+                  L"Windows\\Temp 内联接点指向 Program Files 不得被 BL-030 Allow 覆盖 -> Confirm BL-017",
+                  Describe(rj));
+            RemoveDirectoryW(tempJunc.c_str());
+        } else {
+            Check(true, L"Windows\\Temp 联接点创建无权限，跳过用例");
+        }
+    }
+
+    // CopyTree 子项命中黑名单时正确回传 policyDenied（kExitPolicyDenied）
+    {
+        const std::wstring copySrc = root + L"\\CopyNestedDenySrc";
+        const std::wstring copyDst = root + L"\\CopyNestedDenyDst";
+        const std::wstring nestedLink = copySrc + L"\\self_hardlink.exe";
+        DeleteFileW(nestedLink.c_str());
+        RemoveDirectoryW(copySrc.c_str());
+        RemoveDirectoryW(copyDst.c_str());
+        EnsureDir(copySrc);
+        EnsureDir(copyDst);
+        const std::wstring exe = PathResolver::SelfExePath();
+        const std::wstring mkLink = L"cmd.exe /c mklink /H \"" + nestedLink + L"\" \"" + exe + L"\" >nul 2>&1";
+        _wsystem(mkLink.c_str());
+        if (GetFileAttributesW(nestedLink.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            ApplyOptions qopts;
+            qopts.quiet = true;
+            BatchResult rc = FileOps::Copy({copySrc}, copyDst, qopts, nullptr);
+            Check(rc.skipCount == 1 && !rc.items.empty() && rc.items.front().policyDenied &&
+                      rc.items.front().code == kExitPolicyDenied,
+                  L"FileOps::Copy 嵌套子项命中黑名单回传 policyDenied (code=4)");
+            DeleteFileW(nestedLink.c_str());
+        } else {
+            Check(true, L"嵌套硬链接创建被跳过（跨卷或无权限），跳过用例");
+        }
+        RemoveDirectoryW((copyDst + L"\\CopyNestedDenySrc").c_str());
+        RemoveDirectoryW(copyDst.c_str());
+        RemoveDirectoryW(copySrc.c_str());
+    }
+
+    // FileOps::Delete 支持取消令牌（已取消时不删除目标）
+    {
+        const std::wstring cancelFile = root + L"\\cancel_guard.tmp";
+        TouchFile(cancelFile);
+        std::atomic<bool> cancelFlag{true};
+        ApplyOptions copts;
+        copts.quiet = true;
+        copts.cancel = &cancelFlag;
+        BatchResult rb = FileOps::Delete({cancelFile}, copts, nullptr);
+        const bool stillThere = GetFileAttributesW(cancelFile.c_str()) != INVALID_FILE_ATTRIBUTES;
+        Check(rb.cancelled && stillThere, L"FileOps::Delete 取消令牌生效且未误删文件");
+        DeleteFileW(cancelFile.c_str());
+    }
+
+    // System32 非硬禁进程（如 cmd.exe）须被 InspectProcessForKill 标为 highRiskProc（BL-016），
+    // 且 KillProcess(confirmed=false) 与 fail-closed 均不得误杀
+    {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        std::wstring cmd = L"C:\\Windows\\System32\\cmd.exe /c ping -n 10 127.0.0.1 >nul";
+        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        cmdBuf.push_back(L'\0');
+        if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            KillCheckResult chk = LockBreaker::InspectProcessForKill(pi.dwProcessId, L"C:\\Windows\\System32\\cmd.exe");
+            Check(chk.allowed && chk.highRiskProc && chk.rule == L"BL-016",
+                  L"InspectProcessForKill 将 System32\\cmd.exe 标为高危确认进程（BL-016）", chk.rule);
+
+            std::wstring kmsg;
+            const bool killedNoConfirm = LockBreaker::KillProcess(pi.dwProcessId, false, &kmsg);
+            const bool aliveAfterDeny = WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT;
+            Check(!killedNoConfirm && aliveAfterDeny,
+                  L"LockBreaker::KillProcess 未确认时拒绝终止 System32 进程（BL-016）", kmsg);
+
+            PolicyGuard::TestForceCrcFailure(true);
+            PolicyGuard::Init(nullptr);
+            const bool killedFailClosed = LockBreaker::KillProcess(pi.dwProcessId, true, &kmsg);
+            PolicyGuard::TestForceCrcFailure(false);
+            PolicyGuard::Init(nullptr);
+            Check(!killedFailClosed && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT,
+                  L"LockBreaker::KillProcess 在 fail-closed 保护模式下直接拒绝", kmsg);
+
+            TerminateProcess(pi.hProcess, 0);
+            WaitForSingleObject(pi.hProcess, 3000);
+            CloseHandle(pi.hProcess);
+        } else {
+            Check(true, L"无法启动临时 cmd.exe 子进程，跳过 BL-016 进程确认用例");
+        }
+    }
+
+    // 批量确认多规则聚合：同批命中 BL-016 与 BL-017 时，确认弹窗应完整展示两条规则与原因
+    {
+        ApplyOptions mopts;
+        mopts.quiet = false;
+        std::wstring seenRules, seenReasons;
+        size_t seenCount = 0;
+        BatchResult bm = FileOps::Unlock(
+            {L"C:\\Windows\\System32\\notepad.exe", L"C:\\Program Files"}, mopts,
+            [&](const ConfirmRequest& req) {
+                seenRules = req.rule;
+                seenReasons = req.reason;
+                seenCount = req.paths.size();
+                return false;   // 取消执行，不碰真实系统文件
+            });
+        Check(bm.cancelled && seenCount == 2 &&
+                  seenRules.find(L"BL-016") != std::wstring::npos &&
+                  seenRules.find(L"BL-017") != std::wstring::npos &&
+                  seenReasons.find(L"；") != std::wstring::npos,
+              L"FileOps 批量确认聚合多条不同 Confirm 规则（BL-016 + BL-017）", seenRules);
+    }
+
+    // SetLangByTag 与 5 语言新文案表校验
+    {
+        const Lang saved = GetLang();
+        Check(SetLangByTag(L"en") && GetLang() == Lang::En &&
+                  std::wstring(T(Str::BtnOk)) == L"OK" &&
+                  std::wstring(T(Str::MenuRemoveFromList)) == L"Remove from list",
+              L"SetLangByTag(en) 切换并读取英文文案");
+        Check(SetLangByTag(L"zh-TW") && GetLang() == Lang::ZhTW &&
+                  std::wstring(T(Str::BtnOk)) == L"確定",
+              L"SetLangByTag(zh-TW) 切换并读取繁体台湾文案");
+        SetLang(saved);
     }
 
     // 三段式提示

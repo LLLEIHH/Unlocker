@@ -32,14 +32,9 @@ void SaveLastDir(const std::wstring& path) {
 std::wstring LoadLastDir() {
     wchar_t buf[MAX_PATH * 4]{};
     DWORD bytes = sizeof(buf);
-    HKEY k = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kLastDirKey, 0, KEY_READ, &k) == ERROR_SUCCESS) {
-        if (RegQueryValueExW(k, kLastDirValue, nullptr, nullptr, reinterpret_cast<BYTE*>(buf), &bytes) ==
-            ERROR_SUCCESS) {
-            RegCloseKey(k);
-            return buf;
-        }
-        RegCloseKey(k);
+    if (RegGetValueW(HKEY_CURRENT_USER, kLastDirKey, kLastDirValue, RRF_RT_REG_SZ, nullptr,
+                     buf, &bytes) == ERROR_SUCCESS && buf[0] != L'\0') {
+        return buf;
     }
     return {};
 }
@@ -108,11 +103,11 @@ std::vector<std::wstring> PickFiles(HWND owner) {
     dlg->SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
 
     COMDLG_FILTERSPEC filters[] = {
-        { L"所有文件", L"*.*" },
-        { L"驱动与模块 (*.sys;*.dll)", L"*.sys;*.dll" },
+        { T(Str::FilterAllFiles), L"*.*" },
+        { T(Str::FilterDrivers), L"*.sys;*.dll" },
     };
     dlg->SetFileTypes(ARRAYSIZE(filters), filters);
-    dlg->SetTitle(L"选择要解锁的文件");
+    dlg->SetTitle(T(Str::PickFileTitle));
     SetStartFolder(dlg);
 
     if (SUCCEEDED(dlg->Show(owner))) out = CollectResults(dlg);
@@ -130,7 +125,7 @@ std::vector<std::wstring> PickFolders(HWND owner) {
     DWORD opts = 0;
     dlg->GetOptions(&opts);
     dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-    dlg->SetTitle(L"选择要解锁的文件夹");
+    dlg->SetTitle(T(Str::PickFolderTitle));
     SetStartFolder(dlg);
 
     if (SUCCEEDED(dlg->Show(owner))) out = CollectResults(dlg);
@@ -146,21 +141,37 @@ constexpr DWORD kRenameStyle    = WS_POPUP | WS_CAPTION | WS_SYSMENU;
 constexpr DWORD kRenameExStyle  = WS_EX_DLGMODALFRAME;
 constexpr int   kRenameEditId   = 3101;
 
+bool IsReservedDeviceFileName(const std::wstring& name) {
+    const size_t dot = name.find(L'.');
+    const std::wstring stem = ToUpper(dot == std::wstring::npos ? name : name.substr(0, dot));
+    if (stem == L"CON" || stem == L"PRN" || stem == L"AUX" || stem == L"NUL") return true;
+    if (stem.size() == 4 &&
+        (stem.compare(0, 3, L"COM") == 0 || stem.compare(0, 3, L"LPT") == 0) &&
+        stem[3] >= L'1' && stem[3] <= L'9') {
+        return true;
+    }
+    return false;
+}
+
 bool IsValidNewFileName(const std::wstring& name, std::wstring* errOut) {
     if (name.empty() || name == L"." || name == L"..") {
-        if (errOut) *errOut = L"名称不能为空，且不能为 . 或 ..";
+        if (errOut) *errOut = T(Str::ErrRenameEmpty);
         return false;
     }
     if (name.back() == L' ' || name.back() == L'.') {
-        if (errOut) *errOut = L"名称末尾不能是空格或小数点";
+        if (errOut) *errOut = T(Str::ErrRenameTrailing);
         return false;
     }
     for (wchar_t c : name) {
         if (c < 0x20 || c == L'\\' || c == L'/' || c == L':' || c == L'*' ||
             c == L'?' || c == L'"' || c == L'<' || c == L'>' || c == L'|') {
-            if (errOut) *errOut = L"名称不能包含 \\ / : * ? \" < > | 或控制字符";
+            if (errOut) *errOut = T(Str::ErrRenameIllegalChar);
             return false;
         }
+    }
+    if (IsReservedDeviceFileName(name)) {
+        if (errOut) *errOut = T(Str::ErrRenameReserved);
+        return false;
     }
     return true;
 }
@@ -187,6 +198,16 @@ LRESULT CALLBACK RenameBtnSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                                    UINT_PTR idSubclass, DWORD_PTR refData) {
     auto* st = reinterpret_cast<RenameDlgState*>(refData);
     switch (msg) {
+        case WM_KEYDOWN:
+            if (wParam == VK_RETURN) {
+                SendMessageW(hwnd, BM_CLICK, 0, 0);
+                return 0;
+            }
+            if (wParam == VK_ESCAPE) {
+                PostMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDCANCEL, 0), 0);
+                return 0;
+            }
+            break;
         case WM_MOUSEMOVE:
             if (st && !st->hot[hwnd]) {
                 st->hot[hwnd] = true;
@@ -292,12 +313,12 @@ LRESULT CALLBACK RenameDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                                        0, 0, 10, 10, hwnd,
                                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(kRenameEditId)),
                                        inst, nullptr);
-            st->btnOk = CreateWindowExW(0, L"BUTTON", L"确定",
+            st->btnOk = CreateWindowExW(0, L"BUTTON", T(Str::BtnOk),
                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         0, 0, 10, 10, hwnd,
                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)),
                                         inst, nullptr);
-            st->btnCancel = CreateWindowExW(0, L"BUTTON", L"取消",
+            st->btnCancel = CreateWindowExW(0, L"BUTTON", T(Str::BtnCancel),
                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                             0, 0, 10, 10, hwnd,
                                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)),
@@ -324,7 +345,7 @@ LRESULT CALLBACK RenameDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             GetClientRect(hwnd, &rc);
             theme::FillSolid(dc, rc, theme::Color(theme::Token::WindowBg));
             if (st) {
-                const wchar_t* prompt = st->isDir ? L"输入新的文件夹名称：" : L"输入新的文件名称：";
+                const wchar_t* prompt = st->isDir ? T(Str::RenamePromptDir) : T(Str::RenamePromptFile);
                 theme::DrawTextLine(dc, prompt, st->labelRc, theme::FontBody(),
                                     theme::Color(theme::Token::TextPrimary),
                                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -404,6 +425,22 @@ LRESULT CALLBACK RenameDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 DestroyWindow(hwnd);
                 return 0;
             }
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+            if (suggested) {
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                             suggested->right - suggested->left, suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if (st) {
+                if (st->edit) {
+                    SendMessageW(st->edit, WM_SETFONT, reinterpret_cast<WPARAM>(theme::FontBody()), TRUE);
+                }
+                LayoutRenameDlg(*st);
+            }
+            InvalidateRect(hwnd, nullptr, TRUE);
             return 0;
         }
         case WM_CLOSE:

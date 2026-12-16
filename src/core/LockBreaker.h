@@ -4,6 +4,7 @@
 //   Level 3 远程卸 DLL 映像（正式不实现：跨进程注入 FreeLibrary 极易触发 EDR 告警且易导致宿主崩溃）
 //   Level 4 终止进程 / Level 5 重启后执行
 #include <windows.h>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -22,7 +23,7 @@ constexpr DWORD kDispositionIgnoreReadonly = 0x00000010;
 struct KillCheckResult {
     bool         allowed      = false;
     bool         policyDenied = false;
-    bool         highRiskProc = false;   // svchost.exe / explorer.exe
+    bool         highRiskProc = false;   // svchost.exe / explorer.exe 或 Windows 系统目录进程（BL-016）
     bool         mismatch     = false;   // PID 已退出或映像路径不匹配（疑似 PID 复用）
     std::wstring name;
     std::wstring fullPath;
@@ -43,7 +44,8 @@ public:
     static int CloseHandlesForPath(const std::wstring& path, int rounds = 3,
                                    std::vector<DWORD>* touchedPids = nullptr,
                                    DWORD* lastError = nullptr,
-                                   bool includeDescendants = false);
+                                   bool includeDescendants = false,
+                                   std::atomic<bool>* cancel = nullptr);
 
     static bool CloseRemoteHandle(DWORD pid, HANDLE hRemote);
 

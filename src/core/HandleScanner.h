@@ -90,9 +90,6 @@ public:
     static std::vector<DWORD> FindImageMappers(const std::wstring& canonical,
                                                std::atomic<bool>* cancel = nullptr);
 
-    static bool IsImageMappedBy(const std::wstring& canonical,
-                                const std::vector<DWORD>& pids);
-
     static int FileTypeIndex();
 };
 

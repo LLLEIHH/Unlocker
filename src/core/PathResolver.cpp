@@ -138,18 +138,55 @@ std::wstring PathResolver::DeviceToDosWithMap(const DeviceMapEntries& map,
 }
 
 std::wstring PathResolver::StripPrefix(std::wstring p) {
+    auto isDrivePrefix = [](const std::wstring& s) {
+        return s.size() >= 2 &&
+               ((s[0] >= L'A' && s[0] <= L'Z') || (s[0] >= L'a' && s[0] <= L'z')) &&
+               s[1] == L':';
+    };
+    auto stripGlobalOrUnc = [](std::wstring& s) -> bool {
+        // \\?\UNC\server\share / \??\UNC\server\share -> \\server\share
+        if (s.size() >= 4 && _wcsnicmp(s.c_str(), L"UNC\\", 4) == 0) {
+            s = L"\\\\" + s.substr(4);
+            return true;
+        }
+        // \\?\GLOBALROOT\Device\... / \\?\GLOBALROOT\??\C:\... -> \Device\... / \??\C:\...
+        if (s.size() >= 11 && _wcsnicmp(s.c_str(), L"GLOBALROOT\\", 11) == 0) {
+            s = s.substr(10);   // 保留前导反斜杠
+            return true;
+        }
+        return false;
+    };
+
     for (;;) {
         if (p.size() >= 4 && p.compare(0, 4, L"\\\\?\\") == 0) {
             p = p.substr(4);
-            // \\?\UNC\server\share -> \\server\share
-            if (p.size() >= 4 && _wcsnicmp(p.c_str(), L"UNC\\", 4) == 0) {
-                p = L"\\\\" + p.substr(4);
-            }
+            stripGlobalOrUnc(p);
             continue;
         }
         if (p.size() >= 4 && p.compare(0, 4, L"\\??\\") == 0) {
             p = p.substr(4);
+            stripGlobalOrUnc(p);
             continue;
+        }
+        if (p.size() >= 10 && _wcsnicmp(p.c_str(), L"\\GLOBAL??\\", 10) == 0) {
+            p = p.substr(10);
+            stripGlobalOrUnc(p);
+            continue;
+        }
+        if (p.size() >= 4 && p.compare(0, 4, L"\\\\.\\") == 0) {
+            std::wstring rest = p.substr(4);
+            const bool isFileLike =
+                isDrivePrefix(rest) ||
+                (rest.size() >= 11 && _wcsnicmp(rest.c_str(), L"GLOBALROOT\\", 11) == 0) ||
+                (rest.size() >= 4 && _wcsnicmp(rest.c_str(), L"UNC\\", 4) == 0) ||
+                (rest.size() >= 4 && rest.compare(0, 4, L"\\\\?\\") == 0) ||
+                (rest.size() >= 4 && rest.compare(0, 4, L"\\??\\") == 0) ||
+                (rest.size() >= 10 && _wcsnicmp(rest.c_str(), L"\\GLOBAL??\\", 10) == 0);
+            if (isFileLike) {
+                p = std::move(rest);
+                stripGlobalOrUnc(p);
+                continue;
+            }
         }
         break;
     }
@@ -236,6 +273,11 @@ std::wstring PathResolver::Normalize(const std::wstring& rawIn) {
         if (!dos.empty()) p = dos;
     }
 
+    // 裸盘符 "C:"（例如 \\.\C: 剥前缀后）应视为卷根 "C:\"，避免 GetFullPathNameW 解析成当前工作目录
+    if (IsVolumeRoot(p) && p.size() == 2) {
+        p.push_back(L'\\');
+    }
+
     // GetFullPathName 负责折叠 . / ..，相对路径也一并基于当前目录解析
     std::wstring full = CallFullPathName(p);
     if (!full.empty()) p = std::move(full);
@@ -261,6 +303,10 @@ std::wstring PathResolver::NormalizeKeepSpelling(const std::wstring& rawIn) {
     if (p.size() >= 2 && p.compare(0, 2, L"\\\\") != 0) {
         const std::wstring dos = DeviceToDos(p);
         if (!dos.empty()) p = dos;
+    }
+
+    if (IsVolumeRoot(p) && p.size() == 2) {
+        p.push_back(L'\\');
     }
 
     std::wstring full = CallFullPathName(p);
@@ -484,10 +530,6 @@ std::vector<std::wstring> PathResolver::ComparisonKeys(const std::wstring& path)
     }
 
     return keys;
-}
-
-bool PathResolver::HasReparsePrefix(const std::wstring& p) {
-    return IStartsWith(p, L"\\\\?\\") || IStartsWith(p, L"\\??\\");
 }
 
 std::wstring PathResolver::SelfExePath() {

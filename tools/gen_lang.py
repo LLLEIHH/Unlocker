@@ -310,6 +310,58 @@ ROWS = [
                             "terminating it may disrupt services or restart Explorer."),
     ("DlgKillCancelled", "已取消结束进程。", "已取消結束處理程序。", "已取消結束處理程序。",
                          "已取消結束處理程序。", "Process termination was cancelled."),
+
+    ("MenuLocateFile", "在资源管理器中定位", "在檔案總管中顯示", "在檔案總管中顯示", "在檔案總管中顯示",
+                       "Open file location"),
+    ("MenuCopyFilePath", "复制路径", "複製路徑", "複製路徑", "複製路徑", "Copy path"),
+    ("MenuRemoveFromList", "从列表移出", "從清單移除", "從清單移除", "從清單移除", "Remove from list"),
+    ("MenuClearList", "清空列表", "清空清單", "清空清單", "清空清單", "Clear list"),
+
+    ("PickFileTitle", "选择要解锁的文件", "選擇要解除鎖定的檔案", "選擇要解除鎖定的檔案", "選擇要解除鎖定的檔案",
+                      "Select files to unlock"),
+    ("PickFolderTitle", "选择文件夹", "選擇資料夾", "選擇資料夾", "選擇資料夾", "Select folder"),
+    ("FilterAllFiles", "所有文件", "所有檔案", "所有檔案", "所有檔案", "All files"),
+    ("FilterDrivers", "驱动与模块 (*.sys;*.dll)", "驅動程式與模組 (*.sys;*.dll)",
+                      "驅動程式與模組 (*.sys;*.dll)", "驅動程式與模組 (*.sys;*.dll)",
+                      "Drivers & modules (*.sys;*.dll)"),
+
+    ("BtnOk", "确定", "確定", "確定", "確定", "OK"),
+    ("BtnCancel", "取消", "取消", "取消", "取消", "Cancel"),
+    ("RenamePromptFile", "输入新的文件名称：", "輸入新的檔案名稱：", "輸入新的檔案名稱：", "輸入新的檔案名稱：",
+                         "Enter new file name:"),
+    ("RenamePromptDir", "输入新的文件夹名称：", "輸入新的資料夾名稱：", "輸入新的資料夾名稱：", "輸入新的資料夾名稱：",
+                        "Enter new folder name:"),
+    ("ErrRenameEmpty", "名称不能为空，且不能为 . 或 ..", "名稱不能為空，且不能為 . 或 ..",
+                       "名稱不能為空，且不能為 . 或 ..", "名稱不能為空，且不能為 . 或 ..",
+                       "Name cannot be empty, '.' or '..'."),
+    ("ErrRenameTrailing", "名称末尾不能是空格或小数点", "名稱結尾不能是空白或小數點",
+                          "名稱結尾不能是空格或小數點", "名稱結尾不能是空格或小數點",
+                          "Name cannot end with a space or period."),
+    ("ErrRenameIllegalChar", "名称不能包含 \\\\ / : * ? \\\" < > | 或控制字符",
+                             "名稱不能包含 \\\\ / : * ? \\\" < > | 或控制字元",
+                             "名稱不能包含 \\\\ / : * ? \\\" < > | 或控制字元",
+                             "名稱不能包含 \\\\ / : * ? \\\" < > | 或控制字元",
+                             "Name cannot contain \\\\ / : * ? \\\" < > | or control characters."),
+    ("ErrRenameReserved", "名称不能使用 Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）",
+                          "名稱不能使用 Windows 保留裝置名稱（CON/PRN/AUX/NUL/COM1-9/LPT1-9）",
+                          "名稱不能使用 Windows 保留裝置名稱（CON/PRN/AUX/NUL/COM1-9/LPT1-9）",
+                          "名稱不能使用 Windows 保留裝置名稱（CON/PRN/AUX/NUL/COM1-9/LPT1-9）",
+                          "Name cannot use a Windows reserved device name (CON/PRN/AUX/NUL/COM1-9/LPT1-9)."),
+
+    ("ConfirmDlgTitle", "Unlocker · 需要确认", "Unlocker · 需要確認", "Unlocker · 需要確認",
+                        "Unlocker · 需要確認", "Unlocker · Confirmation required"),
+    ("ConfirmDlgHeader", "此操作需要管理员权限的再次确认。", "此操作需要系統管理員權限的再次確認。",
+                         "此操作需要系統管理員權限的再次確認。", "此操作需要系統管理員權限的再次確認。",
+                         "This operation requires explicit confirmation."),
+    ("ConfirmDlgRule", "命中规则：%s", "命中規則：%s", "命中規則：%s", "命中規則：%s", "Rule: %s"),
+    ("ConfirmDlgReason", "原因：%s", "原因：%s", "原因：%s", "原因：%s", "Reason: %s"),
+    ("ConfirmDlgAffected", "将影响 %zu 个对象：", "將影響 %zu 個物件：", "將影響 %zu 個物件：",
+                           "將影響 %zu 個物件：", "Affected items (%zu):"),
+    ("ConfirmDlgMore", "  …以及另外 %zu 个", "  …以及另外 %zu 個", "  …以及另外 %zu 個",
+                       "  …以及另外 %zu 個", "  …and %zu more"),
+    ("ConfirmDlgFooter", "确认继续吗？", "確定要繼續嗎？", "確定要繼續嗎？", "確定要繼續嗎？", "Continue?"),
+    ("DlgDeniedMore", "…（另有 %zu 项被拦截）", "…（另有 %zu 項被封鎖）", "…（另有 %zu 項被封鎖）",
+                      "…（另有 %zu 項被封鎖）", "…(%zu more item(s) blocked)"),
 ]
 
 LANGS = ["zhCN", "zhTW", "zhHK", "zhMO", "en"]
@@ -345,6 +397,7 @@ enum class Str : int {{
 
 Lang GetLang();
 void SetLang(Lang lang);
+bool SetLangByTag(const std::wstring& tag);
 
 // 系统首选 UI 语言 → 界面语言。zh-Hant 按地区细分到台/港/澳，其余中文用简体，非中文用英文。
 Lang DetectSystemLang();

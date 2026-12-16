@@ -7,8 +7,6 @@ namespace {
 PfnNtQuerySystemInformation  g_querySystem = nullptr;
 PfnNtQueryObject             g_queryObject = nullptr;
 PfnNtQueryInformationProcess g_queryProc   = nullptr;
-PfnNtSuspendProcess          g_suspend     = nullptr;
-PfnNtResumeProcess           g_resume      = nullptr;
 std::once_flag               g_once;
 
 void ResolveOnce() {
@@ -22,10 +20,6 @@ void ResolveOnce() {
         reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQueryObject")));
     g_queryProc = reinterpret_cast<PfnNtQueryInformationProcess>(
         reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQueryInformationProcess")));
-    g_suspend = reinterpret_cast<PfnNtSuspendProcess>(
-        reinterpret_cast<void*>(GetProcAddress(ntdll, "NtSuspendProcess")));
-    g_resume = reinterpret_cast<PfnNtResumeProcess>(
-        reinterpret_cast<void*>(GetProcAddress(ntdll, "NtResumeProcess")));
 }
 }  // namespace
 
@@ -37,7 +31,5 @@ bool Init() {
 PfnNtQuerySystemInformation  QuerySystemInformation()  { Init(); return g_querySystem; }
 PfnNtQueryObject             QueryObject()             { Init(); return g_queryObject; }
 PfnNtQueryInformationProcess QueryInformationProcess() { Init(); return g_queryProc; }
-PfnNtSuspendProcess          SuspendProcess()          { Init(); return g_suspend; }
-PfnNtResumeProcess           ResumeProcess()           { Init(); return g_resume; }
 
 }  // namespace nt

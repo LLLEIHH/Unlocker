@@ -7,6 +7,7 @@
 
 #include "common/Lang.h"
 #include "common/StringUtil.h"
+#include "core/PathResolver.h"
 
 namespace ul::shell {
 namespace {
@@ -23,11 +24,7 @@ constexpr const wchar_t* kLegacyDir   = L"Software\\Classes\\Directory\\shellex\
 constexpr const wchar_t* kAppKey      = L"Software\\Unlocker";
 constexpr const wchar_t* kPromptValue = L"ShellMenuAsked";
 
-std::wstring ExePath() {
-    wchar_t buf[MAX_PATH * 4]{};
-    const DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
-    return n == 0 ? std::wstring() : std::wstring(buf, n);
-}
+std::wstring ExePath() { return PathResolver::SelfExePath(); }
 
 std::wstring QuotedExe() { return L"\"" + ExePath() + L"\""; }
 
@@ -66,15 +63,11 @@ bool WriteEntry(const wchar_t* sub, const std::wstring& text, const std::wstring
 
 bool ReadCommand(const wchar_t* sub, std::wstring* out) {
     const std::wstring cmdKey = std::wstring(sub) + L"\\command";
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, cmdKey.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) return false;
-
     wchar_t buf[2048]{};
     DWORD bytes = sizeof(buf);
-    DWORD type = 0;
-    const LONG rc = RegQueryValueExW(key, nullptr, nullptr, &type, reinterpret_cast<BYTE*>(buf), &bytes);
-    RegCloseKey(key);
-    if (rc != ERROR_SUCCESS || type != REG_SZ) return false;
+    const LONG rc = RegGetValueW(HKEY_CURRENT_USER, cmdKey.c_str(), nullptr, RRF_RT_REG_SZ,
+                                 nullptr, buf, &bytes);
+    if (rc != ERROR_SUCCESS) return false;
     *out = buf;
     return true;
 }

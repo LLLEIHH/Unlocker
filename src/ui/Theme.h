@@ -73,13 +73,14 @@ void InitProcess();                   // 建窗口之前调：GDI+ 启动 + uxth
 bool Init(HWND hwnd);                 // 建窗口之后调：读主题、建画刷字体
 void Shutdown();
 void Refresh(HWND hwnd);              // 主题 / DPI / 非客户区度量变化时重建
+void ReleaseOldFonts();               // 在各控件已 WM_SETFONT 换上新字体后再安全释放旧 HFONT
 void ApplyWindowFrame(HWND hwnd);     // DWM 圆角 + 深色标题 + 深色滚动条
 void ApplyChildTheme(HWND child);     // 子控件（列表/表头）跟随深浅色
 void ClearChildTheme(HWND child);     // 关掉视觉样式（全自绘的控件用，避免系统态覆盖）
 void SetThemeClass(HWND child, const wchar_t* cls);  // 指定视觉样式类（组合框等原生控件用）
 
 Mode GetMode();                  // 当前偏好（不读取系统，只看用户选择）
-void SetMode(Mode mode);         // 写注册表并重建调色板；调用方负责重绘窗口
+void SetMode(Mode mode);         // 写注册表偏好；随后调用 Refresh 重建调色板并重绘窗口
 
 const Palette& Get();
 bool  IsDark();

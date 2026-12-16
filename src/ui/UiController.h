@@ -21,7 +21,7 @@ void ReapScanThreads(UiApp& app);
 void StartLocalScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstring>>& targets,
                     uint64_t gen);
 void StartDeepScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstring>>& targets,
-                   uint64_t gen);
+                   uint64_t gen, bool allowSpawn = true);
 
 void AddPaths(UiApp& app, const UiViewHooks& view, const std::vector<std::wstring>& raw);
 void RescanAll(UiApp& app, const UiViewHooks& view);

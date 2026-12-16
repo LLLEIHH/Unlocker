@@ -1,6 +1,6 @@
 #pragma once
 // NTAPI 声明与结构体。
-// 只用于「查询」：枚举句柄、取对象名、挂起进程。没有任何写操作。
+// 仅用于只读查询：枚举句柄、取对象名、查询关键进程标记。没有任何写/注入操作。
 #include <windows.h>
 #include <winternl.h>
 #include <string>
@@ -40,15 +40,11 @@ namespace nt {
 using PfnNtQuerySystemInformation  = NTSTATUS(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
 using PfnNtQueryObject             = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 using PfnNtQueryInformationProcess = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
-using PfnNtSuspendProcess          = NTSTATUS(NTAPI*)(HANDLE);
-using PfnNtResumeProcess           = NTSTATUS(NTAPI*)(HANDLE);
 
 // 延迟解析 ntdll 导出，失败则相关能力整体降级（扫描会返回空而不是崩溃）。
 bool Init();
 PfnNtQuerySystemInformation  QuerySystemInformation();
 PfnNtQueryObject             QueryObject();
 PfnNtQueryInformationProcess QueryInformationProcess();
-PfnNtSuspendProcess          SuspendProcess();
-PfnNtResumeProcess           ResumeProcess();
 
 }  // namespace nt

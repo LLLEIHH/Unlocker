@@ -53,9 +53,6 @@ public:
     // 扫描器比对用的一组候选键（大写）：真身、文本归一化、设备形式、短名形式
     static std::vector<std::wstring> ComparisonKeys(const std::wstring& path);
 
-    // 只做字符串层面的重解析点解析，不访问磁盘（用于已拿到的句柄名）
-    static bool HasReparsePrefix(const std::wstring& p);
-
 private:
     static std::wstring StripPrefix(std::wstring p);
     static std::wstring CollapseDots(const std::wstring& p);

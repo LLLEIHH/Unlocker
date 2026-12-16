@@ -17,6 +17,7 @@
 #include "common/NtApi.h"
 #include "common/StringUtil.h"
 #include "core/PathResolver.h"
+#include "core/Privilege.h"
 
 namespace ul {
 namespace {
@@ -54,24 +55,6 @@ bool EnumHandles(std::vector<HandleEntry>& out) {
     return false;
 }
 
-std::wstring QueryImagePathFromHandle(HANDLE h) {
-    if (!h) return {};
-    wchar_t stackBuf[512];
-    DWORD len = static_cast<DWORD>(std::size(stackBuf));
-    if (QueryFullProcessImageNameW(h, 0, stackBuf, &len)) {
-        return std::wstring(stackBuf, len);
-    }
-    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-        std::wstring heap(32768, L'\0');
-        DWORD len2 = static_cast<DWORD>(heap.size());
-        if (QueryFullProcessImageNameW(h, 0, heap.data(), &len2)) {
-            heap.resize(len2);
-            return heap;
-        }
-    }
-    return {};
-}
-
 DWORD ParentPidOf(DWORD pid) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
@@ -93,7 +76,7 @@ bool IsSameExeProcess(DWORD pid) {
     if (self.empty()) return false;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) return false;
-    const std::wstring img = QueryImagePathFromHandle(h);
+    const std::wstring img = QueryProcessImagePath(h);
     CloseHandle(h);
     return !img.empty() && IEquals(PathResolver::Normalize(img), PathResolver::Normalize(self));
 }
@@ -125,6 +108,9 @@ public:
             ctx_->ownedOnAbandon = h;
             h = nullptr;
             ctx_->abandoned.store(true, std::memory_order_release);
+            // 唤醒可能恰好在超时临界点完成并回到 WaitForSingleObject(req) 的旧工作线程，
+            // 防止该线程永久挂死并泄漏线程栈与 ownedOnAbandon 内核句柄。
+            if (ctx_->req) SetEvent(ctx_->req);
             ctx_.reset();
             ++leaks_;
             if (leaks_ >= 20) {
@@ -288,7 +274,7 @@ ProcessInfo QueryProcessInfo(DWORD pid) {
         return pi;
     }
 
-    pi.fullPath = QueryImagePathFromHandle(h);
+    pi.fullPath = QueryProcessImagePath(h);
     if (pi.fullPath.empty()) {
         HMODULE mod = nullptr;
         DWORD need = 0;
@@ -319,17 +305,48 @@ ProcessInfo QueryProcessInfo(DWORD pid) {
     return pi;
 }
 
+const wchar_t* BaseNamePtr(const wchar_t* path) {
+    if (!path) return L"";
+    const wchar_t* slash = wcsrchr(path, L'\\');
+    return slash ? (slash + 1) : path;
+}
+
+HANDLE SnapshotModules(DWORD pid) {
+    // MSDN：目标进程正在加载/卸载模块时 TH32CS_SNAPMODULE 可能瞬态返回 ERROR_BAD_LENGTH，需短重试
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        if (snap != INVALID_HANDLE_VALUE) return snap;
+        if (GetLastError() != ERROR_BAD_LENGTH) return INVALID_HANDLE_VALUE;
+        Sleep(10);
+    }
+    return INVALID_HANDLE_VALUE;
+}
+
+bool ModulePathMatches(const wchar_t* modPath, const std::wstring& canonical) {
+    if (!modPath || !modPath[0]) return false;
+    if (IEquals(PathResolver::Normalize(modPath), canonical)) return true;
+    // 经由目录联接点或符号链接加载的模块：仅 Normalize 不会解重解析点，补一次真身比对
+    const std::wstring modCanon = PathResolver::CanonicalPath(modPath, nullptr);
+    return !modCanon.empty() && IEquals(modCanon, canonical);
+}
+
 bool ProcessMapsPath(DWORD pid, const std::wstring& canonical) {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    HANDLE snap = SnapshotModules(pid);
     if (snap == INVALID_HANDLE_VALUE) return false;
 
+    const std::wstring targetBase = BaseNamePtr(canonical.c_str());
     bool found = false;
     MODULEENTRY32W me{};
     me.dwSize = sizeof(me);
     if (Module32FirstW(snap, &me)) {
         do {
-            if (me.szExePath[0] &&
-                IEquals(PathResolver::Normalize(me.szExePath), canonical)) {
+            if (!me.szExePath[0]) continue;
+            // 先按文件名 O(1) 字符串预筛，跳过 99.9% 无关模块，避免数万次 GetLongPathNameW 磁盘 I/O
+            const wchar_t* modBase = BaseNamePtr(me.szExePath);
+            if (!IEquals(modBase, targetBase) && wcschr(me.szExePath, L'~') == nullptr) {
+                continue;
+            }
+            if (ModulePathMatches(me.szExePath, canonical)) {
                 found = true;
                 break;
             }
@@ -340,16 +357,33 @@ bool ProcessMapsPath(DWORD pid, const std::wstring& canonical) {
 }
 
 // 快速判断文件是否是 PE 映像（EXE/DLL/SYS/OCX 等）：只读 2 字节 'MZ'，对普通文档零额外扫描开销
-bool HasPeHeader(const std::wstring& path) {
+bool HasPeHeader(const std::wstring& path, bool* accessDenied = nullptr) {
+    if (accessDenied) *accessDenied = false;
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    if (h == INVALID_HANDLE_VALUE) {
+        if (accessDenied && GetLastError() == ERROR_ACCESS_DENIED) *accessDenied = true;
+        return false;
+    }
     char sig[2]{};
     DWORD got = 0;
     const bool ok = ReadFile(h, sig, 2, &got, nullptr) && got == 2 && sig[0] == 'M' && sig[1] == 'Z';
     CloseHandle(h);
     return ok;
+}
+
+// 运行中的 EXE / 加载中的 DLL 被内核 Mm 标记写冲突：即便 DELETE 打开成功且非提权枚举不到高权限进程模块，
+// FILE_WRITE_DATA 仍会精确返回 ERROR_SHARING_VIOLATION（只读文件/ACL 拒绝返回的是 ERROR_ACCESS_DENIED）。
+bool IsPeImageWriteLocked(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), FILE_WRITE_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        return false;
+    }
+    return GetLastError() == ERROR_SHARING_VIOLATION;
 }
 
 std::vector<DWORD> AllPids() {
@@ -612,8 +646,55 @@ void FindOwnersMulti(const std::vector<std::pair<std::wstring, bool>>& targets,
     }
 }
 
+// 批量映像映射扫描：对多个 PE 目标只枚举一次全系统进程与模块快照，并按文件名 O(1) 预筛
+std::vector<std::set<DWORD>> FindImageMappersBatch(const std::vector<std::wstring>& canonicals,
+                                                   std::atomic<bool>* cancel) {
+    std::vector<std::set<DWORD>> out(canonicals.size());
+    if (canonicals.empty()) return out;
+
+    std::unordered_map<std::wstring, std::vector<size_t>> byBase;
+    for (size_t i = 0; i < canonicals.size(); ++i) {
+        if (canonicals[i].empty()) continue;
+        byBase[ToUpper(BaseNamePtr(canonicals[i].c_str()))].push_back(i);
+    }
+    if (byBase.empty()) return out;
+
+    const std::set<DWORD> skip = BuildSkipPidSet();
+    for (DWORD pid : AllPids()) {
+        if (cancel && cancel->load(std::memory_order_acquire)) break;
+        if (skip.count(pid)) continue;
+
+        HANDLE snap = SnapshotModules(pid);
+        if (snap == INVALID_HANDLE_VALUE) continue;
+
+        MODULEENTRY32W me{};
+        me.dwSize = sizeof(me);
+        if (Module32FirstW(snap, &me)) {
+            do {
+                if (!me.szExePath[0]) continue;
+                std::wstring key = ToUpper(BaseNamePtr(me.szExePath));
+                auto it = byBase.find(key);
+                if (it == byBase.end()) {
+                    if (wcschr(me.szExePath, L'~') == nullptr) continue;
+                    const std::wstring expanded = PathResolver::Normalize(me.szExePath);
+                    it = byBase.find(ToUpper(BaseNamePtr(expanded.c_str())));
+                    if (it == byBase.end()) continue;
+                }
+                for (size_t idx : it->second) {
+                    if (ModulePathMatches(me.szExePath, canonicals[idx])) {
+                        out[idx].insert(pid);
+                    }
+                }
+            } while (Module32NextW(snap, &me));
+        }
+        CloseHandle(snap);
+    }
+    return out;
+}
+
 void FinalizeReport(FileReport& rep, OccupancyState probeState, const ScanOptions& opts,
-                    std::atomic<bool>* cancel) {
+                    std::atomic<bool>* cancel, bool isPe,
+                    const std::set<DWORD>* precomputedMappers) {
     rep.totalFileHandles = static_cast<int>(rep.owners.size());
     rep.descendantHandles = 0;
     for (const auto& o : rep.owners) {
@@ -622,59 +703,53 @@ void FinalizeReport(FileReport& rep, OccupancyState probeState, const ScanOption
     rep.subtreeLocked = rep.directory && rep.descendantHandles > 0;
 
     // 映像映射检测：
-    // 1) 已有句柄持有者：检查其模块列表；
-    // 2) 运行中 .exe / 加载中 .dll 通常没有 File 句柄且 Probe(DELETE) 可能返回 Opened，
-    //    当 owners 为空且（文件被锁 OR 文件具备 PE 头 'MZ'）时扫全系统进程模块列表，
-    //    并把命中的 PID 真正补入 rep.owners（否则 UI 与 --force 均看不到占用进程）。
+    // 1) 批量扫全系统时直接使用 precomputedMappers（避免 N 个 PE 文件重复扫描全系统进程）；
+    // 2) 未走全系统扫描时仅检查已有句柄持有者。
     bool imageMapped = false;
     if (opts.detectImageMapping && !rep.directory && !rep.canonical.empty() &&
         !(cancel && cancel->load(std::memory_order_acquire))) {
-        std::vector<DWORD> candidates;
-        for (const auto& o : rep.owners) candidates.push_back(o.proc.pid);
-        std::sort(candidates.begin(), candidates.end());
-        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
-
-        const bool isPe = HasPeHeader(rep.canonical);
-        const bool shouldScanAll =
-            (candidates.empty() && probeState == OccupancyState::Locked) ||
-            (isPe && (probeState == OccupancyState::Locked || probeState == OccupancyState::Opened));
-        if (shouldScanAll) {
-            const std::set<DWORD> skip = BuildSkipPidSet();
-            for (DWORD pid : AllPids()) {
-                if (!skip.count(pid)) candidates.push_back(pid);
-            }
-            std::sort(candidates.begin(), candidates.end());
-            candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
-        }
-
-        if (!candidates.empty()) {
-            std::set<DWORD> mapped;
-            for (DWORD pid : candidates) {
+        std::set<DWORD> mapped;
+        if (precomputedMappers) {
+            mapped = *precomputedMappers;
+        } else {
+            std::set<DWORD> ownerPids;
+            for (const auto& o : rep.owners) ownerPids.insert(o.proc.pid);
+            for (DWORD pid : ownerPids) {
                 if (cancel && cancel->load(std::memory_order_acquire)) break;
                 if (ProcessMapsPath(pid, rep.canonical)) mapped.insert(pid);
             }
-            if (!mapped.empty()) {
-                imageMapped = true;
-                std::set<DWORD> existing;
-                for (auto& o : rep.owners) {
-                    existing.insert(o.proc.pid);
-                    if (mapped.count(o.proc.pid)) o.isImageMapping = true;
-                }
-                for (DWORD pid : mapped) {
-                    if (existing.count(pid)) continue;
-                    HandleOwner mo;
-                    mo.proc = QueryProcessInfo(pid);
-                    mo.proc.handleCount = 1;
-                    mo.isImageMapping = true;
-                    rep.owners.push_back(std::move(mo));
-                }
+        }
+
+        if (!mapped.empty()) {
+            imageMapped = true;
+            std::set<DWORD> existing;
+            for (auto& o : rep.owners) {
+                existing.insert(o.proc.pid);
+                if (mapped.count(o.proc.pid)) o.isImageMapping = true;
+            }
+            for (DWORD pid : mapped) {
+                if (existing.count(pid)) continue;
+                HandleOwner mo;
+                mo.proc = QueryProcessInfo(pid);
+                mo.proc.handleCount = 1;
+                mo.isImageMapping = true;
+                rep.owners.push_back(std::move(mo));
             }
         }
     }
 
+    // 非提权扫描高权限运行中的 EXE/DLL：Probe(DELETE) 返回 Opened 且打不开高权限进程模块快照，
+    // 补一次 FILE_WRITE_DATA 写共享探测，避免误报成「可操作」。
+    bool peWriteLocked = false;
+    if (!imageMapped && isPe && !rep.directory && probeState == OccupancyState::Opened &&
+        rep.owners.empty() && !rep.canonical.empty() &&
+        !(cancel && cancel->load(std::memory_order_acquire))) {
+        peWriteLocked = IsPeImageWriteLocked(rep.canonical);
+    }
+
     switch (probeState) {
         case OccupancyState::Opened:
-            if (imageMapped) rep.state = OccupancyState::ImageMapped;
+            if (imageMapped || peWriteLocked) rep.state = OccupancyState::ImageMapped;
             else rep.state = rep.owners.empty() ? OccupancyState::Free : OccupancyState::Opened;
             break;
         case OccupancyState::Locked:
@@ -696,8 +771,10 @@ void FinalizeReport(FileReport& rep, OccupancyState probeState, const ScanOption
 
     if (!opts.elevated) {
         if (probeState == OccupancyState::AccessDenied) rep.needElevation = true;
+        if (peWriteLocked) rep.needElevation = true;
         if (!rep.skippedPids.empty() &&
-            (rep.state == OccupancyState::Locked || rep.state == OccupancyState::LockedByKernel)) {
+            (rep.state == OccupancyState::Locked || rep.state == OccupancyState::LockedByKernel ||
+             (rep.state == OccupancyState::ImageMapped && rep.owners.empty()))) {
             rep.needElevation = true;
         }
     }
@@ -809,6 +886,8 @@ std::vector<DWORD> HandleScanner::FindImageMappers(const std::wstring& canonical
     if (canonical.empty()) return out;
     const std::wstring norm = PathResolver::Normalize(canonical);
     if (norm.empty()) return out;
+    bool accessDenied = false;
+    if (!HasPeHeader(norm, &accessDenied) && !accessDenied) return out;
     const std::set<DWORD> skip = BuildSkipPidSet();
     for (DWORD pid : AllPids()) {
         if (cancel && cancel->load(std::memory_order_acquire)) break;
@@ -816,13 +895,6 @@ std::vector<DWORD> HandleScanner::FindImageMappers(const std::wstring& canonical
         if (ProcessMapsPath(pid, norm)) out.push_back(pid);
     }
     return out;
-}
-
-bool HandleScanner::IsImageMappedBy(const std::wstring& canonical, const std::vector<DWORD>& pids) {
-    for (DWORD pid : pids) {
-        if (ProcessMapsPath(pid, canonical)) return true;
-    }
-    return false;
 }
 
 std::vector<FileReport> HandleScanner::ScanBatch(const std::vector<std::wstring>& paths,
@@ -886,12 +958,40 @@ std::vector<FileReport> HandleScanner::ScanBatch(const std::vector<std::wstring>
     std::vector<DWORD> sharedSkipped;
     FindOwnersMulti(activeTargets, ownersBatch, &sharedSkipped, cancel);
 
+    std::vector<bool> activeIsPe(activeIndices.size(), false);
+    std::vector<size_t> peBatchPos(activeIndices.size(), static_cast<size_t>(-1));
+    std::vector<std::wstring> peBatchCanonicals;
+
     for (size_t k = 0; k < activeIndices.size(); ++k) {
-        if (cancel && cancel->load(std::memory_order_acquire)) break;
         const size_t idx = activeIndices[k];
         reports[idx].owners = std::move(ownersBatch[k]);
         reports[idx].skippedPids = sharedSkipped;
-        FinalizeReport(reports[idx], probeStates[idx], opts, cancel);
+
+        if (opts.detectImageMapping && !reports[idx].directory && !reports[idx].canonical.empty()) {
+            const bool isPe = HasPeHeader(reports[idx].canonical);
+            activeIsPe[k] = isPe;
+            const OccupancyState pst = probeStates[idx];
+            const bool shouldScanAll =
+                (reports[idx].owners.empty() && pst == OccupancyState::Locked) ||
+                (isPe && (pst == OccupancyState::Locked || pst == OccupancyState::Opened));
+            if (shouldScanAll) {
+                peBatchPos[k] = peBatchCanonicals.size();
+                peBatchCanonicals.push_back(reports[idx].canonical);
+            }
+        }
+    }
+
+    std::vector<std::set<DWORD>> peMappersBatch;
+    if (!peBatchCanonicals.empty() && !(cancel && cancel->load(std::memory_order_acquire))) {
+        peMappersBatch = FindImageMappersBatch(peBatchCanonicals, cancel);
+    }
+
+    for (size_t k = 0; k < activeIndices.size(); ++k) {
+        if (cancel && cancel->load(std::memory_order_acquire)) break;
+        const size_t idx = activeIndices[k];
+        const std::set<DWORD>* pre =
+            (peBatchPos[k] < peMappersBatch.size()) ? &peMappersBatch[peBatchPos[k]] : nullptr;
+        FinalizeReport(reports[idx], probeStates[idx], opts, cancel, activeIsPe[k], pre);
         if (progress) progress(L"完成", static_cast<int>(k + 1), static_cast<int>(activeIndices.size()));
     }
     return reports;

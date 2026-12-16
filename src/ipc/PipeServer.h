@@ -17,6 +17,8 @@ public:
 
     // 供测试注入：跳过 UAC / 身份校验（仅 policy_tests 与自检使用）
     static void SetTestMode(bool on);
+    // 供测试注入：仅测试模式下覆盖空闲超时（传 0 恢复默认 5 分钟）
+    static void SetIdleTimeoutForTest(DWORD ms);
 };
 
 }  // namespace ul

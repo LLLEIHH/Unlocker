@@ -89,15 +89,34 @@ void UpdateFileRow(int idx) {
 
 void RefreshFileList() {
     if (!g.listFiles) return;
+
+    // 从旧列表项的 LVIF_PARAM 读取稳定条目 ID，即便 g.items 已增删也能准确保留选区与焦点
+    std::set<uint64_t> selectedIds;
+    uint64_t focusedId = 0;
+    auto readRowId = [](int row) -> uint64_t {
+        LVITEMW q{};
+        q.mask = LVIF_PARAM;
+        q.iItem = row;
+        return ListView_GetItem(g.listFiles, &q) ? static_cast<uint64_t>(q.lParam) : 0;
+    };
+    for (int i = ListView_GetNextItem(g.listFiles, -1, LVNI_SELECTED); i >= 0;
+         i = ListView_GetNextItem(g.listFiles, i, LVNI_SELECTED)) {
+        if (const uint64_t id = readRowId(i); id != 0) selectedIds.insert(id);
+    }
+    if (const int foc = ListView_GetNextItem(g.listFiles, -1, LVNI_FOCUSED); foc >= 0) {
+        focusedId = readRowId(foc);
+    }
+
     SendMessageW(g.listFiles, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(g.listFiles);
 
     for (size_t i = 0; i < g.items.size(); ++i) {
         const UiItem& it = g.items[i];
         LVITEMW lv{};
-        lv.mask = LVIF_TEXT;
+        lv.mask = LVIF_TEXT | LVIF_PARAM;
         lv.iItem = static_cast<int>(i);
         lv.pszText = const_cast<wchar_t*>(it.path.c_str());
+        lv.lParam = static_cast<LPARAM>(it.id);
         ListView_InsertItem(g.listFiles, &lv);
 
         const std::wstring sizeText = it.dir ? T(Str::EntryIsDir) : FormatSize(it.size);
@@ -106,6 +125,13 @@ void RefreshFileList() {
         ListView_SetItemText(g.listFiles, static_cast<int>(i), 1, const_cast<wchar_t*>(sizeText.c_str()));
         ListView_SetItemText(g.listFiles, static_cast<int>(i), 2, const_cast<wchar_t*>(ownerText.c_str()));
         ListView_SetItemText(g.listFiles, static_cast<int>(i), 3, const_cast<wchar_t*>(stateText.c_str()));
+
+        UINT stMask = 0;
+        if (selectedIds.count(it.id)) stMask |= LVIS_SELECTED;
+        if (focusedId != 0 && it.id == focusedId) stMask |= LVIS_FOCUSED;
+        if (stMask != 0) {
+            ListView_SetItemState(g.listFiles, static_cast<int>(i), stMask, stMask);
+        }
     }
     SendMessageW(g.listFiles, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g.listFiles, nullptr, TRUE);
@@ -139,6 +165,9 @@ void RefreshProcessList() {
                 if (m.pid == o.pid) {
                     m.handles += o.handles;
                     if (m.via.empty()) m.via = o.via;
+                    if (o.image) m.image = true;
+                    if (m.fullPath.empty()) m.fullPath = o.fullPath;
+                    if (m.desc.empty()) m.desc = o.desc;
                     found = true;
                     break;
                 }
@@ -282,15 +311,20 @@ void ApplyThemeChange() {
     LayoutMainWindow(g, g.hwnd);
     RedrawWindow(g.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     RefreshSettingsDialogTheme();
+    theme::ReleaseOldFonts();
 }
 
-void LocateProcessInExplorer(const UiOwner& ow) {
-    if (ow.fullPath.empty()) return;
+void LocatePathInExplorer(const std::wstring& path) {
+    if (path.empty()) return;
     PIDLIST_ABSOLUTE pidl = nullptr;
-    if (SUCCEEDED(SHParseDisplayName(ow.fullPath.c_str(), nullptr, &pidl, 0, nullptr))) {
+    if (SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr))) {
         SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
         CoTaskMemFree(pidl);
     }
+}
+
+void LocateProcessInExplorer(const UiOwner& ow) {
+    LocatePathInExplorer(ow.fullPath);
 }
 
 void CopyTextToClipboard(HWND hwnd, const std::wstring& text) {
@@ -386,6 +420,138 @@ void HandleProcessContextMenu(HWND hwnd, POINT screenPt) {
     }
 }
 
+void RemoveSelectedFiles() {
+    if (g.busy || !g.listFiles) return;
+    std::set<uint64_t> toRemove;
+    for (int i = ListView_GetNextItem(g.listFiles, -1, LVNI_SELECTED); i >= 0;
+         i = ListView_GetNextItem(g.listFiles, i, LVNI_SELECTED)) {
+        if (static_cast<size_t>(i) < g.items.size()) {
+            toRemove.insert(g.items[static_cast<size_t>(i)].id);
+        }
+    }
+    if (toRemove.empty()) return;
+    std::vector<UiItem> kept;
+    kept.reserve(g.items.size());
+    for (auto& it : g.items) {
+        if (!toRemove.count(it.id)) kept.push_back(std::move(it));
+    }
+    g.items = std::move(kept);
+    RefreshFileList();
+    RefreshProcessList();
+    if (g.items.empty()) SetStatus(g, IdleStatusText());
+}
+
+void ClearAllFiles() {
+    if (g.busy || g.items.empty()) return;
+    g.items.clear();
+    RefreshFileList();
+    RefreshProcessList();
+    SetStatus(g, IdleStatusText());
+}
+
+void HandleFileContextMenu(HWND hwnd, POINT screenPt) {
+    if (!g.listFiles) return;
+    int row = -1;
+    if (screenPt.x == -1 && screenPt.y == -1) {
+        row = ListView_GetNextItem(g.listFiles, -1, LVNI_SELECTED);
+        if (row < 0) row = ListView_GetNextItem(g.listFiles, -1, LVNI_FOCUSED);
+        RECT rc{};
+        if (row >= 0 && ListView_GetItemRect(g.listFiles, row, &rc, LVIR_BOUNDS)) {
+            screenPt.x = rc.left + theme::Scale(20);
+            screenPt.y = rc.bottom;
+            ClientToScreen(g.listFiles, &screenPt);
+        } else {
+            GetWindowRect(g.listFiles, &rc);
+            screenPt.x = rc.left + theme::Scale(20);
+            screenPt.y = rc.top + theme::Scale(36);
+        }
+    } else {
+        POINT clientPt = screenPt;
+        ScreenToClient(g.listFiles, &clientPt);
+        LVHITTESTINFO hti{};
+        hti.pt = clientPt;
+        row = ListView_HitTest(g.listFiles, &hti);
+        if (row >= 0 && static_cast<size_t>(row) < g.items.size()) {
+            if ((ListView_GetItemState(g.listFiles, row, LVIS_SELECTED) & LVIS_SELECTED) == 0) {
+                ListView_SetItemState(g.listFiles, -1, 0, LVIS_SELECTED);
+                ListView_SetItemState(g.listFiles, row, LVIS_SELECTED | LVIS_FOCUSED,
+                                      LVIS_SELECTED | LVIS_FOCUSED);
+            }
+        }
+    }
+
+    std::vector<const UiItem*> selItems;
+    for (int i = ListView_GetNextItem(g.listFiles, -1, LVNI_SELECTED); i >= 0;
+         i = ListView_GetNextItem(g.listFiles, i, LVNI_SELECTED)) {
+        if (static_cast<size_t>(i) < g.items.size()) {
+            selItems.push_back(&g.items[static_cast<size_t>(i)]);
+        }
+    }
+    const UiItem* focusItem =
+        (row >= 0 && static_cast<size_t>(row) < g.items.size())
+            ? &g.items[static_cast<size_t>(row)]
+            : (!selItems.empty() ? selItems.front() : nullptr);
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    const bool hasFocus = focusItem != nullptr && !focusItem->path.empty();
+    const bool hasSel = !selItems.empty();
+    const bool hasAny = !g.items.empty();
+
+    AppendMenuW(menu, MF_STRING | (hasFocus ? MF_ENABLED : MF_GRAYED), ID_FILE_LOCATE, T(Str::MenuLocateFile));
+    AppendMenuW(menu, MF_STRING | (hasSel ? MF_ENABLED : MF_GRAYED), ID_FILE_COPY_PATH, T(Str::MenuCopyFilePath));
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | ((!g.busy && hasSel) ? MF_ENABLED : MF_GRAYED), ID_FILE_REMOVE,
+                T(Str::MenuRemoveFromList));
+    AppendMenuW(menu, MF_STRING | ((!g.busy && hasAny) ? MF_ENABLED : MF_GRAYED), ID_FILE_CLEAR,
+                T(Str::MenuClearList));
+
+    const UINT cmd = static_cast<UINT>(
+        TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd, nullptr));
+    DestroyMenu(menu);
+
+    switch (cmd) {
+        case ID_FILE_LOCATE:
+            if (focusItem) LocatePathInExplorer(focusItem->path);
+            break;
+        case ID_FILE_COPY_PATH: {
+            std::wstring joined;
+            for (size_t i = 0; i < selItems.size(); ++i) {
+                if (i) joined += L"\r\n";
+                joined += selItems[i]->path;
+            }
+            CopyTextToClipboard(hwnd, joined);
+            break;
+        }
+        case ID_FILE_REMOVE:
+            RemoveSelectedFiles();
+            break;
+        case ID_FILE_CLEAR:
+            ClearAllFiles();
+            break;
+        default:
+            break;
+    }
+}
+
+bool ValidateOperableTargetsOrNotify(HWND hwnd, IpcOp op) {
+    auto sel = SelectedItems();
+    std::vector<const UiItem*> deniedItems;
+    for (auto* it : sel) {
+        if (!it) continue;
+        if (it->verdict == Verdict::Deny) { deniedItems.push_back(it); continue; }
+        if (it->state == OccupancyState::NotFound) continue;
+        return true;
+    }
+    if (!deniedItems.empty()) {
+        ShowDeniedTargetsDialog(hwnd, op, deniedItems);
+    } else {
+        MessageBoxW(hwnd, T(Str::DlgNoTargets), L"Unlocker", MB_ICONINFORMATION | MB_OK);
+    }
+    return false;
+}
+
 void ShowDeniedDialog(const UiItem& it) {
     std::wstring text = it.rule.empty() ? T(Str::DlgDeniedTitle)
                                         : (it.rule + T(Str::DlgDeniedSuffix));
@@ -474,6 +640,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (g.elevated) PatchDropForElevatedUi(hwnd);
             theme::Init(hwnd);
             CreateControls(hwnd);
+            theme::ReleaseOldFonts();
             LayoutMainWindow(g, hwnd);
             UpdateButtons();
             SetStatus(g, IdleStatusText());
@@ -628,10 +795,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
             if (paths) {
-                if (!paths->empty()) AddPaths(g, MakeViewHooks(), *paths);
+                if (!paths->empty()) {
+                    // Explorer 右键多选会瞬时发来多条独立消息：用 90ms 防抖合并成一次 AddPaths/ScanBatch，
+                    // 避免并发拉起数十个全系统句柄扫描线程。
+                    g.pendingShellPaths.insert(g.pendingShellPaths.end(), paths->begin(), paths->end());
+                    if (g.pendingShellPaths.size() >= 100) {
+                        KillTimer(hwnd, kTimerShellBatch);
+                        std::vector<std::wstring> batch = std::move(g.pendingShellPaths);
+                        g.pendingShellPaths.clear();
+                        AddPaths(g, MakeViewHooks(), batch);
+                    } else {
+                        SetTimer(hwnd, kTimerShellBatch, 90, nullptr);
+                    }
+                }
                 delete paths;
             }
             return 0;
+        }
+
+        case WM_TIMER: {
+            if (wParam == kTimerShellBatch) {
+                KillTimer(hwnd, kTimerShellBatch);
+                if (!g.pendingShellPaths.empty()) {
+                    std::vector<std::wstring> batch = std::move(g.pendingShellPaths);
+                    g.pendingShellPaths.clear();
+                    AddPaths(g, MakeViewHooks(), batch);
+                }
+                return 0;
+            }
+            break;
         }
 
         case WM_APP_STATUS: {
@@ -640,10 +832,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
-        case WM_APP_SCAN_DONE:
+        case WM_APP_SCAN_DONE: {
             g.busy = false;
+            bool clearedAny = false;
+            for (auto& it : g.items) {
+                if (it.scanning) {
+                    it.scanning = false;
+                    clearedAny = true;
+                }
+            }
+            if (clearedAny) RefreshFileList();
             UpdateButtons();
             return 0;
+        }
 
         case WM_APP_SCAN_ITEM: {
             std::unique_ptr<ScanMsg> m(reinterpret_cast<ScanMsg*>(lParam));
@@ -680,9 +881,33 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!done) return 0;
             if (wParam == 2) {
                 g.busy = false;
+                std::vector<std::pair<uint64_t, std::wstring>> needLocalFallback;
+                const uint64_t fallbackGen = g.nextScanGen++;
+                for (auto& it : g.items) {
+                    it.scanning = false;
+                    if (!it.scanned && it.verdict != Verdict::Deny) {
+                        it.scanning = true;
+                        it.scanGen = fallbackGen;
+                        needLocalFallback.emplace_back(it.id, it.path);
+                    }
+                }
+                RefreshFileList();
+                RefreshProcessList();
                 UpdateButtons();
                 SetStatus(g, done->summary);
-                MessageBoxW(hwnd, done->summary.c_str(), L"Unlocker", MB_ICONWARNING | MB_OK);
+
+                const bool cancelled =
+                    done->summary.find(T(Str::ErrElevationCancelled)) != std::wstring::npos ||
+                    done->summary.find(L"已取消提权") != std::wstring::npos;
+                if (cancelled) {
+                    MessageBoxW(hwnd, T(Str::DlgElevationCancelled), L"Unlocker",
+                                MB_ICONINFORMATION | MB_OK);
+                } else {
+                    MessageBoxW(hwnd, done->summary.c_str(), L"Unlocker", MB_ICONWARNING | MB_OK);
+                }
+                if (!needLocalFallback.empty()) {
+                    StartLocalScan(g, needLocalFallback, fallbackGen);
+                }
                 return 0;
             }
             ApplyOpResult(g, MakeViewHooks(), *done);
@@ -711,6 +936,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 return 0;
             }
+            if (hdr->hwndFrom == g.listFiles && hdr->code == LVN_KEYDOWN) {
+                auto* kd = reinterpret_cast<NMLVKEYDOWN*>(lParam);
+                if (kd->wVKey == VK_DELETE && !g.busy) {
+                    RemoveSelectedFiles();
+                    return 0;
+                }
+                if (kd->wVKey == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+                    ListView_SetItemState(g.listFiles, -1, LVIS_SELECTED, LVIS_SELECTED);
+                    RefreshProcessList();
+                    return 0;
+                }
+                return 0;
+            }
             if (hdr->hwndFrom == g.listFiles && hdr->code == NM_DBLCLK) {
                 auto* nv = reinterpret_cast<NMITEMACTIVATE*>(lParam);
                 if (nv->iItem >= 0 && static_cast<size_t>(nv->iItem) < g.items.size()) {
@@ -730,6 +968,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_CONTEXTMENU: {
+            if (reinterpret_cast<HWND>(wParam) == g.listFiles) {
+                POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                HandleFileContextMenu(hwnd, pt);
+                return 0;
+            }
             if (reinterpret_cast<HWND>(wParam) == g.listProcs) {
                 POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
                 HandleProcessContextMenu(hwnd, pt);
@@ -753,6 +996,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
                 case ID_DEEP_SCAN: {
+                    if (g.busy) return 0;
                     const uint64_t gen = g.nextScanGen++;
                     std::vector<std::pair<uint64_t, std::wstring>> targets;
                     for (auto& it : g.items) {
@@ -778,6 +1022,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_UNLOCK: StartOp(g, view, IpcOp::Unlock, L""); return 0;
                 case ID_DELETE: StartOp(g, view, IpcOp::Delete, L""); return 0;
                 case ID_RENAME: {
+                    if (g.busy) return 0;
                     auto sel = SelectedItems();
                     UiItem* target = nullptr;
                     std::vector<const UiItem*> deniedItems;
@@ -803,16 +1048,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
                 case ID_MOVE: {
+                    if (g.busy) return 0;
+                    if (!ValidateOperableTargetsOrNotify(hwnd, IpcOp::Move)) return 0;
                     auto dirs = PickFolders(hwnd);
                     if (!dirs.empty()) StartOp(g, view, IpcOp::Move, dirs.front());
                     return 0;
                 }
                 case ID_COPY: {
+                    if (g.busy) return 0;
+                    if (!ValidateOperableTargetsOrNotify(hwnd, IpcOp::Copy)) return 0;
                     auto dirs = PickFolders(hwnd);
                     if (!dirs.empty()) StartOp(g, view, IpcOp::Copy, dirs.front());
                     return 0;
                 }
                 case ID_RESCAN:
+                    if (g.busy) return 0;
                     RescanAll(g, view);
                     return 0;
                 case ID_SETTINGS:
@@ -849,6 +1099,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_DESTROY:
+            KillTimer(hwnd, kTimerShellBatch);
+            g.pendingShellPaths.clear();
             g.hwnd.store(nullptr, std::memory_order_release);
             PostQuitMessage(0);
             return 0;

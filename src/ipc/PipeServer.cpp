@@ -29,7 +29,8 @@ namespace {
 constexpr DWORD kIdleTimeoutMs = 5 * 60 * 1000;   // 空闲 5 分钟自退
 constexpr DWORD kHelloTimeoutMs = 15000;
 
-bool g_testMode = false;
+bool  g_testMode = false;
+DWORD g_testIdleTimeoutMs = 0;
 
 bool IsValidPipeName(const std::wstring& name) {
     // 不允许裸跑 worker：管道名必须是本程序生成的形态，否则 Unlocker.exe --worker 就是个 LOLBin
@@ -100,23 +101,6 @@ bool ConnectServer(HANDLE pipe, DWORD timeoutMs) {
     return ok || e == ERROR_PIPE_CONNECTED;
 }
 
-std::wstring QueryImagePath(HANDLE h) {
-    wchar_t stackBuf[512];
-    DWORD len = static_cast<DWORD>(std::size(stackBuf));
-    if (QueryFullProcessImageNameW(h, 0, stackBuf, &len)) {
-        return std::wstring(stackBuf, len);
-    }
-    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-        std::wstring heap(32768, L'\0');
-        DWORD len2 = static_cast<DWORD>(heap.size());
-        if (QueryFullProcessImageNameW(h, 0, heap.data(), &len2)) {
-            heap.resize(len2);
-            return heap;
-        }
-    }
-    return {};
-}
-
 // 三重校验，缺一不可（4.10.3(2)），使用同一进程句柄完成映像与创建时间核对
 bool VerifyClient(HANDLE pipe, const WorkerContext& ctx, unsigned long long workerStart,
                   std::wstring* why) {
@@ -140,7 +124,7 @@ bool VerifyClient(HANDLE pipe, const WorkerContext& ctx, unsigned long long work
         if (why) *why = L"无法打开客户端进程";
         return false;
     }
-    const std::wstring clientImage = QueryImagePath(h);
+    const std::wstring clientImage = QueryProcessImagePath(h);
     FILETIME ct{}, et{}, kt{}, ut{};
     const bool gotTimes = GetProcessTimes(h, &ct, &et, &kt, &ut) != FALSE;
     CloseHandle(h);
@@ -186,61 +170,12 @@ std::wstring BuildSddl(const WorkerContext& ctx, std::wstring* err) {
     return sddl;
 }
 
-bool ShowConfirmDialog(const ConfirmRequest& req) {
-    std::wstring text;
-    text += L"此操作需要管理员权限的再次确认。\r\n\r\n";
-    text += L"命中规则：" + req.rule + L"\r\n";
-    text += L"原因：" + req.reason + L"\r\n\r\n";
-    text += L"将影响 " + std::to_wstring(req.paths.size()) + L" 个对象：\r\n";
-    const size_t shown = std::min<size_t>(req.paths.size(), 8);
-    for (size_t i = 0; i < shown; ++i) text += L"  " + req.paths[i] + L"\r\n";
-    if (req.paths.size() > shown) {
-        text += L"  …以及另外 " + std::to_wstring(req.paths.size() - shown) + L" 个\r\n";
-    }
-    text += L"\r\n确认继续吗？";
-
-    const int r = MessageBoxW(nullptr, text.c_str(), L"Unlocker · 需要确认",
-                              MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND | MB_DEFBUTTON2);
-    return r == IDYES;
-}
-
-int MapExitCode(const BatchResult& batch) {
-    if (batch.failCount == 0 && batch.skipCount == 0) {
-        return batch.anyReboot ? kExitRebootRequired : kExitOk;
-    }
-    for (const auto& it : batch.items) {
-        if (it.policyDenied) return kExitPolicyDenied;
-    }
-    for (const auto& it : batch.items) {
-        if (it.needConfirm) return kExitNeedConfirm;
-    }
-    if (batch.okCount == 0 && batch.items.empty()) return kExitNoOwner;
-    if (batch.skipCount > 0) return kExitNeedConfirm;
-    return kExitUnlockFailed;
-}
-
-json::Value BatchToJson(uint64_t id, const BatchResult& batch, int exitCode) {
-    json::Value root = json::Value::MakeObject();
-    root.Set("id", json::Value::MakeNumber(static_cast<double>(id)));
-    root.Set("ok", json::Value::MakeBool(batch.failCount == 0 && batch.skipCount == 0));
-    root.Set("code", json::Value::MakeNumber(exitCode));
-    root.Set("okCount", json::Value::MakeNumber(batch.okCount));
-    root.Set("failCount", json::Value::MakeNumber(batch.failCount));
-    root.Set("skipCount", json::Value::MakeNumber(batch.skipCount));
-    root.Set("needConfirm", json::Value::MakeBool(batch.needConfirm));
-    root.Set("reboot", json::Value::MakeBool(batch.anyReboot));
-
-    json::Value results = json::Value::MakeArray();
-    for (const auto& it : batch.items) results.arr.push_back(proto::ItemResultToJson(it));
-    root.Set("results", std::move(results));
-    return root;
-}
-
 struct SessionState {
     HANDLE            pipe = INVALID_HANDLE_VALUE;
     std::mutex        writeMu;
     std::atomic<bool> cancel{false};
     std::atomic<bool> disconnected{false};
+    std::atomic<bool> opActive{false};
 
     bool Send(const std::string& payload) {
         std::lock_guard<std::mutex> lk(writeMu);
@@ -248,6 +183,13 @@ struct SessionState {
         const bool ok = WriteFrame(pipe, payload);
         if (!ok) disconnected.store(true, std::memory_order_release);
         return ok;
+    }
+};
+
+struct OpActiveReset {
+    SessionState* sess = nullptr;
+    ~OpActiveReset() {
+        if (sess) sess->opActive.store(false, std::memory_order_release);
     }
 };
 
@@ -322,12 +264,18 @@ void HandleScan(SessionState* sess, const IpcRequest& req, const WorkerContext& 
 }
 
 void HandleFileOp(SessionState* sess, const IpcRequest& req, const WorkerContext& ctx) {
+    if (req.items.empty()) {
+        sess->Send(json::Dump(proto::ErrorResponse(req.id, kExitBadArgs, L"缺少操作目标路径")));
+        return;
+    }
+
     ApplyOptions opts;
     opts.force       = req.force;
     opts.allowReboot = req.reboot || req.op == IpcOp::Reboot;
     opts.quiet       = ctx.quiet || req.quiet;
     opts.elevated    = IsElevated();
     opts.caller      = req.caller.empty() ? std::wstring(L"worker") : Utf8ToUtf16(req.caller);
+    opts.cancel      = &sess->cancel;
 
     ConfirmFn confirm;
     if (!opts.quiet) {
@@ -336,7 +284,7 @@ void HandleFileOp(SessionState* sess, const IpcRequest& req, const WorkerContext
                 sess->cancel.load(std::memory_order_acquire)) {
                 return false;
             }
-            const bool yes = ShowConfirmDialog(cr);
+            const bool yes = proto::ShowInteractiveConfirmDialog(cr, &sess->cancel);
             // 若弹窗期间客户端已断开或取消，不得继续执行破坏性操作
             if (sess->disconnected.load(std::memory_order_acquire) ||
                 sess->cancel.load(std::memory_order_acquire)) {
@@ -375,8 +323,8 @@ void HandleFileOp(SessionState* sess, const IpcRequest& req, const WorkerContext
         }
     }
 
-    const int code = MapExitCode(batch);
-    sess->Send(json::Dump(BatchToJson(req.id, batch, code)));
+    const int code = proto::ExitCodeFromBatch(batch);
+    sess->Send(json::Dump(proto::BatchResultToJson(req.id, batch, code)));
 
     for (const auto& it : batch.items) {
         if (!it.ok && !it.skipped) {
@@ -395,8 +343,8 @@ void HandleKill(SessionState* sess, const IpcRequest& req, const WorkerContext& 
 
     auto finish = [&]() {
         batch.items.push_back(std::move(it));
-        const int code = MapExitCode(batch);
-        sess->Send(json::Dump(BatchToJson(req.id, batch, code)));
+        const int code = proto::ExitCodeFromBatch(batch);
+        sess->Send(json::Dump(proto::BatchResultToJson(req.id, batch, code)));
     };
 
     if (PolicyGuard::FailClosed()) {
@@ -472,7 +420,7 @@ void HandleKill(SessionState* sess, const IpcRequest& req, const WorkerContext& 
         bool confirmed = false;
         if (!sess->disconnected.load(std::memory_order_acquire) &&
             !sess->cancel.load(std::memory_order_acquire)) {
-            confirmed = ShowConfirmDialog(cr);
+            confirmed = proto::ShowInteractiveConfirmDialog(cr, &sess->cancel);
             if (sess->disconnected.load(std::memory_order_acquire) ||
                 sess->cancel.load(std::memory_order_acquire)) {
                 confirmed = false;
@@ -516,6 +464,7 @@ void HandleKill(SessionState* sess, const IpcRequest& req, const WorkerContext& 
 }  // namespace
 
 void PipeServer::SetTestMode(bool on) { g_testMode = on; }
+void PipeServer::SetIdleTimeoutForTest(DWORD ms) { g_testIdleTimeoutMs = ms; }
 
 int PipeServer::Run(const WorkerContext& ctx) {
     if (!IsValidPipeName(ctx.pipeName) || ctx.expectedUiPid == 0) {
@@ -601,11 +550,17 @@ int PipeServer::Run(const WorkerContext& ctx) {
         if (execThread.joinable()) execThread.join();
     };
 
+    const DWORD idleTimeoutMs = (g_testMode && g_testIdleTimeoutMs > 0) ? g_testIdleTimeoutMs : kIdleTimeoutMs;
+
     int exitCode = 0;
     for (;;) {
         frame.clear();
-        if (!ReadFrame(pipe, &frame, kIdleTimeoutMs)) {
+        if (!ReadFrame(pipe, &frame, idleTimeoutMs)) {
             const DWORD e = GetLastError();
+            if (e == ERROR_TIMEOUT && sess.opActive.load(std::memory_order_acquire)) {
+                // 执行线程仍在工作（大目录复制/删除或等待用户确认弹窗），并非空闲，继续等待
+                continue;
+            }
             sess.disconnected.store(true, std::memory_order_release);
             sess.cancel.store(true, std::memory_order_release);
             if (e == ERROR_TIMEOUT) {
@@ -649,6 +604,7 @@ int PipeServer::Run(const WorkerContext& ctx) {
         // 等待上一条常规任务完成后再派发新任务
         joinExec();
         sess.cancel.store(false, std::memory_order_release);
+        if (!req.lang.empty()) SetLangByTag(Utf8ToUtf16(req.lang));
 
         LogI(L"收到请求 op=" + Utf8ToUtf16(OpName(req.op)) + L" items=" +
              std::to_wstring(req.items.size()));
@@ -665,7 +621,11 @@ int PipeServer::Run(const WorkerContext& ctx) {
                 break;
             }
             case IpcOp::Scan:
-                execThread = std::thread([&sess, req, ctx] { HandleScan(&sess, req, ctx); });
+                sess.opActive.store(true, std::memory_order_release);
+                execThread = std::thread([&sess, req, ctx] {
+                    OpActiveReset guard{&sess};
+                    HandleScan(&sess, req, ctx);
+                });
                 break;
             case IpcOp::Unlock:
             case IpcOp::Delete:
@@ -673,10 +633,18 @@ int PipeServer::Run(const WorkerContext& ctx) {
             case IpcOp::Move:
             case IpcOp::Copy:
             case IpcOp::Reboot:
-                execThread = std::thread([&sess, req, ctx] { HandleFileOp(&sess, req, ctx); });
+                sess.opActive.store(true, std::memory_order_release);
+                execThread = std::thread([&sess, req, ctx] {
+                    OpActiveReset guard{&sess};
+                    HandleFileOp(&sess, req, ctx);
+                });
                 break;
             case IpcOp::Kill:
-                execThread = std::thread([&sess, req, ctx] { HandleKill(&sess, req, ctx); });
+                sess.opActive.store(true, std::memory_order_release);
+                execThread = std::thread([&sess, req, ctx] {
+                    OpActiveReset guard{&sess};
+                    HandleKill(&sess, req, ctx);
+                });
                 break;
             default:
                 sess.Send(json::Dump(proto::ErrorResponse(req.id, kExitBadArgs, L"不支持的操作")));

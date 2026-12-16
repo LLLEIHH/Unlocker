@@ -247,7 +247,66 @@ struct Accum {
     std::wstring confirmReason;
 };
 
-void MatchCandidate(const std::wstring& cand, Accum& acc) {
+// 剥离 NTFS 备用数据流（ADS）后缀（例如 ntoskrnl.exe::$DATA、pagefile.sys:stream），
+// 仅检查最后一个路径分隔符之后的冒号，避免影响盘符 "C:"。
+std::wstring StripNtfsStreamSuffix(std::wstring cand) {
+    if (cand.empty()) return cand;
+    const size_t slash = cand.find_last_of(L'\\');
+    const size_t searchFrom = (slash == std::wstring::npos)
+                                  ? ((cand.size() >= 2 && cand[1] == L':') ? 2u : 0u)
+                                  : (slash + 1);
+    const size_t colon = cand.find(L':', searchFrom);
+    if (colon != std::wstring::npos) {
+        cand.resize(colon);
+        // 剥离流名后继续清理尾随空格与小数点（如 "ntoskrnl.exe :$DATA"）
+        const size_t cut = (slash == std::wstring::npos) ? 0u : (slash + 1);
+        if (cand.size() > cut) {
+            std::wstring tail = TrimRightDotsSpaces(cand.substr(cut));
+            cand.replace(cut, cand.size() - cut, tail);
+        }
+        cand = NormalizeSeparators(std::move(cand));
+    }
+    return cand;
+}
+
+void ResolveAccumToResult(const Accum& acc, PolicyResult& r) {
+    if (acc.deny) {
+        r.verdict = Verdict::Deny;
+        r.ruleId = acc.denyId;
+        r.severity = acc.denySeverity;
+        r.reason = acc.denyReason;
+        return;
+    }
+    if (acc.ancestorDeny) {
+        r.verdict = Verdict::Deny;
+        r.ruleId = acc.ancestorDenyId;
+        r.severity = Severity::Crit;
+        r.reason = acc.ancestorDenyReason;
+        return;
+    }
+    if (acc.allowExplicit) {
+        // 显式放行优先于「通用 Confirm」，但永远不能覆盖 Deny（BL-030/031/032）
+        r.verdict = Verdict::Allow;
+        r.ruleId = acc.allowId;
+        r.severity = Severity::Info;
+        r.reason = acc.allowReason;
+        return;
+    }
+    if (acc.confirm) {
+        r.verdict = Verdict::Confirm;
+        r.ruleId = acc.confirmId;
+        r.severity = acc.confirmSeverity;
+        r.reason = acc.confirmReason;
+        return;
+    }
+    r.verdict = Verdict::Allow;
+    r.ruleId = RuleId::BL_NONE;
+    r.severity = Severity::Info;
+    r.reason.clear();
+}
+
+void MatchCandidate(const std::wstring& candIn, Accum& acc) {
+    const std::wstring cand = StripNtfsStreamSuffix(candIn);
     if (cand.empty()) return;
 
     for (size_t i = 0; i < kRuleCount; ++i) {
@@ -599,62 +658,46 @@ PolicyResult PolicyGuard::Evaluate(const std::wstring& rawPath) {
     }
     r.canonical = canon;
 
-    Accum acc;
-    MatchCandidate(ToUpper(canon), acc);
+    // 分别裁决真身与原始归一化路径，取更严格的裁决（Deny > Confirm > Allow），
+    // 防止位于显式 Allow 目录（如 C:\Windows\Temp）中的符号链接压过真实目标（如 Program Files）的 Confirm。
+    Accum canonAcc;
+    MatchCandidate(ToUpper(canon), canonAcc);
+    PolicyResult canonRes = r;
+    ResolveAccumToResult(canonAcc, canonRes);
 
     const std::wstring normRaw = PathResolver::Normalize(rawPath);
-    if (!IEquals(normRaw, canon)) MatchCandidate(ToUpper(normRaw), acc);
-
-    // 直接命中 Deny 优先；其次是「包含硬禁子项的祖先目录」（例如 C:\Windows / C:\Windows\System32）
-    if (!acc.deny && acc.ancestorDeny) {
-        acc.deny = true;
-        acc.denyId = acc.ancestorDenyId;
-        acc.denySeverity = Severity::Crit;
-        acc.denyReason = acc.ancestorDenyReason;
+    if (!IEquals(normRaw, canon)) {
+        Accum rawAcc;
+        MatchCandidate(ToUpper(normRaw), rawAcc);
+        PolicyResult rawRes = r;
+        ResolveAccumToResult(rawAcc, rawRes);
+        if (static_cast<int>(rawRes.verdict) > static_cast<int>(canonRes.verdict)) {
+            r = std::move(rawRes);
+        } else {
+            r = std::move(canonRes);
+        }
+    } else {
+        r = std::move(canonRes);
     }
 
     // FILE_ID 双表：硬链接绕过路径规则（T22）。
     // 路径规则已经命中 Deny 时保留更具体的规则 ID（用户看到 BL-003 比 BL-013 更有用）。
     std::wstring idKey;
-    if (!acc.deny && !g_state.hardDeniedIds.empty() && GetFileIdKey(canon, &idKey)) {
+    if (!r.Denied() && !g_state.hardDeniedIds.empty() && GetFileIdKey(canon, &idKey)) {
         if (g_state.hardDeniedIds.count(idKey)) {
-            acc.deny = true;
-            acc.denyId = RuleId::BL_013;
-            acc.denySeverity = Severity::Crit;
-            acc.denyReason = L"该文件与受保护文件是同一个文件（硬链接），路径不同也按受保护处理";
+            r.verdict = Verdict::Deny;
+            r.ruleId = RuleId::BL_013;
+            r.severity = Severity::Crit;
+            r.reason = L"该文件与受保护文件是同一个文件（硬链接），路径不同也按受保护处理";
         }
     }
 
-    if (acc.deny) {
-        r.verdict = Verdict::Deny;
-        r.ruleId = acc.denyId;
-        r.severity = acc.denySeverity;
-        r.reason = acc.denyReason;
-        return r;
-    }
-    if (acc.allowExplicit) {
-        // 显式放行优先于「通用 Confirm」，但永远不能覆盖 Deny（BL-030/031/032 就是这么设计的）
-        r.verdict = Verdict::Allow;
-        r.ruleId = acc.allowId;
-        r.severity = Severity::Info;
-        r.reason = acc.allowReason;
-        return r;
-    }
-    if (acc.confirm) {
-        r.verdict = Verdict::Confirm;
-        r.ruleId = acc.confirmId;
-        r.severity = acc.confirmSeverity;
-        r.reason = acc.confirmReason;
+    if (r.verdict != Verdict::Allow) {
         return r;
     }
 
-    r.verdict = Verdict::Allow;
-    r.ruleId = RuleId::BL_NONE;
-    r.severity = Severity::Info;
-    r.reason = L"";
-
-    // 4.6.4：拿不到真身就按高危算（从严）
-    if (!resolved) {
+    // 4.6.4：拿不到真身就按高危算（从严）；但显式 Allow（如 BL-030 Temp）且非未解析绕过仍保持既有行为
+    if (!resolved && r.ruleId == RuleId::BL_NONE) {
         r.verdict = Verdict::Confirm;
         r.severity = Severity::High;
         r.reason = L"无法获取该文件的真实路径（可能被独占或拒绝访问），按高危操作处理";
@@ -728,45 +771,30 @@ PolicyResult PolicyGuard::EvaluateDestination(const std::wstring& destPath) {
 
     r.canonical = canonDest;
 
-    Accum acc;
-    MatchCandidate(ToUpper(canonDest), acc);
-    if (!IEquals(normDest, canonDest)) MatchCandidate(ToUpper(normDest), acc);
+    Accum canonAcc;
+    MatchCandidate(ToUpper(canonDest), canonAcc);
+    PolicyResult canonRes = r;
+    ResolveAccumToResult(canonAcc, canonRes);
 
-    if (!acc.deny && acc.ancestorDeny) {
-        acc.deny = true;
-        acc.denyId = acc.ancestorDenyId;
-        acc.denySeverity = Severity::Crit;
-        acc.denyReason = acc.ancestorDenyReason;
+    if (!IEquals(normDest, canonDest)) {
+        Accum rawAcc;
+        MatchCandidate(ToUpper(normDest), rawAcc);
+        PolicyResult rawRes = r;
+        ResolveAccumToResult(rawAcc, rawRes);
+        if (static_cast<int>(rawRes.verdict) > static_cast<int>(canonRes.verdict)) {
+            r = std::move(rawRes);
+        } else {
+            r = std::move(canonRes);
+        }
+    } else {
+        r = std::move(canonRes);
     }
 
-    if (acc.deny) {
-        r.verdict = Verdict::Deny;
-        r.ruleId = acc.denyId;
-        r.severity = acc.denySeverity;
-        r.reason = acc.denyReason;
-        return r;
-    }
-    if (acc.allowExplicit) {
-        r.verdict = Verdict::Allow;
-        r.ruleId = acc.allowId;
-        r.severity = Severity::Info;
-        r.reason = acc.allowReason;
-        return r;
-    }
-    if (acc.confirm) {
-        r.verdict = Verdict::Confirm;
-        r.ruleId = acc.confirmId;
-        r.severity = acc.confirmSeverity;
-        r.reason = acc.confirmReason;
+    if (r.verdict != Verdict::Allow) {
         return r;
     }
 
-    r.verdict = Verdict::Allow;
-    r.ruleId = RuleId::BL_NONE;
-    r.severity = Severity::Info;
-    r.reason = L"";
-
-    if (!ancestorResolved) {
+    if (!ancestorResolved && r.ruleId == RuleId::BL_NONE) {
         r.verdict = Verdict::Confirm;
         r.severity = Severity::High;
         r.reason = L"无法解析目标所在父目录的真实路径，按高危操作处理";

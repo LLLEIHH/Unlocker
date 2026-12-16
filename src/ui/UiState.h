@@ -39,6 +39,12 @@ constexpr int ID_PROC_COPY_PATH = 1102;
 constexpr int ID_PROC_COPY_PID  = 1103;
 constexpr int ID_PROC_KILL      = 1104;
 
+// 文件列表上下文菜单 ID
+constexpr int ID_FILE_LOCATE    = 1201;
+constexpr int ID_FILE_COPY_PATH = 1202;
+constexpr int ID_FILE_REMOVE    = 1203;
+constexpr int ID_FILE_CLEAR     = 1204;
+
 // 设置窗口内部控件
 constexpr int ID_SET_LANG   = 2101;
 constexpr int ID_SET_LINK   = 2102;
@@ -63,6 +69,8 @@ constexpr UINT WM_APP_SCAN_ITEM = WM_APP + 1;
 constexpr UINT WM_APP_SCAN_DONE = WM_APP + 2;
 constexpr UINT WM_APP_OP_DONE   = WM_APP + 3;
 constexpr UINT WM_APP_STATUS    = WM_APP + 4;
+
+constexpr UINT_PTR kTimerShellBatch = 1;
 
 // Fluent Icons / Segoe MDL2 Assets 码位（两套字体在这些码位上兼容）
 constexpr const wchar_t* kGlyphAddFile  = L"\xE8E5";   // Add
@@ -169,6 +177,7 @@ struct UiApp {
     int          titleCenterY = 0;
 
     std::vector<UiItem>  items;
+    std::vector<std::wstring> pendingShellPaths;   // Explorer 多选防抖缓冲队列
     std::vector<UiOwner> displayedProcs; // 进程列表当前各行对应的结构化数据（末尾未知汇总行除外）
     std::vector<int>     procKind;       // 进程列表每行的语义（0 占用 / 1 受保护 / 2 映射 / 3 子项 / 4 未知）
     uint64_t             nextId = 1;

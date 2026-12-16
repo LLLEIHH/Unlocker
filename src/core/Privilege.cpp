@@ -4,6 +4,7 @@
 
 #include <vector>
 
+#include "common/Handles.h"
 #include "common/Log.h"
 
 namespace ul {
@@ -26,11 +27,12 @@ bool SetPrivilegeEnabled(HANDLE tok, const TOKEN_PRIVILEGES& tp, DWORD* outErr) 
 bool EnablePrivilege(const wchar_t* name, bool* assigned) {
     if (assigned) *assigned = false;
 
-    HANDLE tok = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+    HANDLE rawTok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &rawTok)) {
         LogW(L"OpenProcessToken 失败: " + std::to_wstring(GetLastError()));
         return false;
     }
+    Handle tok(rawTok);
 
     LUID luid{};
     bool ok = false;
@@ -41,12 +43,12 @@ bool EnablePrivilege(const wchar_t* name, bool* assigned) {
         tp.Privileges[0].Luid = luid;
         tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
 
-        ok = SetPrivilegeEnabled(tok, tp, &lastErr);
+        ok = SetPrivilegeEnabled(tok.get(), tp, &lastErr);
         if (assigned) *assigned = ok;
     } else {
         lastErr = GetLastError();
     }
-    CloseHandle(tok);
+    tok.reset();
 
     if (!ok) {
         LogW(std::wstring(L"特权未启用: ") + name + L"（" + std::to_wstring(lastErr) + L"）");
@@ -66,12 +68,12 @@ PrivilegeReport EnableWorkerPrivileges() {
 }
 
 bool IsElevated() {
-    HANDLE tok = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    HANDLE rawTok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawTok)) return false;
+    Handle tok(rawTok);
     TOKEN_ELEVATION e{};
     DWORD len = 0;
-    BOOL ok = GetTokenInformation(tok, TokenElevation, &e, sizeof(e), &len);
-    CloseHandle(tok);
+    const BOOL ok = GetTokenInformation(tok.get(), TokenElevation, &e, sizeof(e), &len);
     return ok && e.TokenIsElevated != 0;
 }
 
@@ -91,48 +93,60 @@ std::wstring SidToString(PSID sid) {
 }  // namespace
 
 std::wstring CurrentUserSidString() {
-    HANDLE tok = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return {};
+    HANDLE rawTok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawTok)) return {};
+    Handle tok(rawTok);
     BYTE buf[256]{};
     DWORD len = 0;
-    std::wstring out;
-    if (GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &len)) {
+    if (GetTokenInformation(tok.get(), TokenUser, buf, sizeof(buf), &len)) {
         auto* tu = reinterpret_cast<TOKEN_USER*>(buf);
-        out = SidToString(tu->User.Sid);
+        return SidToString(tu->User.Sid);
     }
-    CloseHandle(tok);
-    return out;
+    return {};
 }
 
 std::wstring UserSidStringOfProcess(DWORD pid) {
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    Handle h(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (!h) return {};
-    HANDLE tok = nullptr;
-    std::wstring out;
-    if (OpenProcessToken(h, TOKEN_QUERY, &tok)) {
-        BYTE buf[256]{};
-        DWORD len = 0;
-        if (GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &len)) {
-            auto* tu = reinterpret_cast<TOKEN_USER*>(buf);
-            out = SidToString(tu->User.Sid);
-        }
-        CloseHandle(tok);
+    HANDLE rawTok = nullptr;
+    if (!OpenProcessToken(h.get(), TOKEN_QUERY, &rawTok)) return {};
+    Handle tok(rawTok);
+    BYTE buf[256]{};
+    DWORD len = 0;
+    if (GetTokenInformation(tok.get(), TokenUser, buf, sizeof(buf), &len)) {
+        auto* tu = reinterpret_cast<TOKEN_USER*>(buf);
+        return SidToString(tu->User.Sid);
     }
-    CloseHandle(h);
-    return out;
+    return {};
 }
 
 bool GetProcessCreationTime(DWORD pid, unsigned long long* out) {
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    Handle h(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (!h) return false;
     FILETIME c{}, e{}, k{}, u{};
-    const bool ok = GetProcessTimes(h, &c, &e, &k, &u) != FALSE;
-    CloseHandle(h);
-    if (!ok) return false;
+    if (!GetProcessTimes(h.get(), &c, &e, &k, &u)) return false;
     if (out) {
         *out = (static_cast<unsigned long long>(c.dwHighDateTime) << 32) | c.dwLowDateTime;
     }
     return true;
+}
+
+std::wstring QueryProcessImagePath(HANDLE hProc) {
+    if (!hProc) return {};
+    wchar_t stackBuf[512];
+    DWORD len = static_cast<DWORD>(std::size(stackBuf));
+    if (QueryFullProcessImageNameW(hProc, 0, stackBuf, &len)) {
+        return std::wstring(stackBuf, len);
+    }
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        std::wstring heap(32768, L'\0');
+        DWORD len2 = static_cast<DWORD>(heap.size());
+        if (QueryFullProcessImageNameW(hProc, 0, heap.data(), &len2)) {
+            heap.resize(len2);
+            return heap;
+        }
+    }
+    return {};
 }
 
 }  // namespace ul

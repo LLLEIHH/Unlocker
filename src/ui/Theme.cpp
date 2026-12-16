@@ -33,6 +33,7 @@ struct State {
     void (WINAPI* flushMenuThemes)() = nullptr;
 
     std::unordered_map<COLORREF, HBRUSH> solidBrushes;
+    std::vector<HFONT>                   retiredFonts;
 };
 
 State s;
@@ -66,17 +67,12 @@ constexpr wchar_t kThemeKey[]   = L"Software\\Unlocker";
 constexpr wchar_t kThemeValue[] = L"Theme";
 
 Mode LoadModePreference() {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kThemeKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+    wchar_t buf[32]{};
+    DWORD bytes = sizeof(buf);
+    if (RegGetValueW(HKEY_CURRENT_USER, kThemeKey, kThemeValue, RRF_RT_REG_SZ, nullptr,
+                     buf, &bytes) != ERROR_SUCCESS || buf[0] == L'\0') {
         return Mode::System;
     }
-    wchar_t buf[32]{};
-    DWORD bytes = sizeof(buf), type = 0;
-    const LONG rc = RegQueryValueExW(key, kThemeValue, nullptr, &type,
-                                     reinterpret_cast<BYTE*>(buf), &bytes);
-    RegCloseKey(key);
-    if (rc != ERROR_SUCCESS || type != REG_SZ) return Mode::System;
-
     const std::wstring v = buf;
     if (_wcsicmp(v.c_str(), L"light") == 0) return Mode::Light;
     if (_wcsicmp(v.c_str(), L"dark") == 0) return Mode::Dark;
@@ -197,15 +193,18 @@ HFONT MakeFont(const LOGFONTW& base, int px, LONG weight, const wchar_t* face) {
     return CreateFontIndirectW(&lf);
 }
 
-void DestroyPalette() {
+void DestroyPalette(bool deferFonts) {
     for (int i = 0; i < static_cast<int>(Token::Count); ++i) {
         if (s.pal.brush[i]) DeleteObject(s.pal.brush[i]);
         s.pal.brush[i] = nullptr;
     }
     for (HFONT* f : { &s.pal.body, &s.pal.strong, &s.pal.title, &s.pal.caption, &s.pal.icon,
                       &s.pal.iconSmall, &s.pal.iconLarge }) {
-        if (*f) DeleteObject(*f);
-        *f = nullptr;
+        if (*f) {
+            if (deferFonts) s.retiredFonts.push_back(*f);
+            else DeleteObject(*f);
+            *f = nullptr;
+        }
     }
 }
 
@@ -215,7 +214,8 @@ void SetColor(Token t, COLORREF c) {
 
 // ---------------------------------------------------------------- 调色板
 void BuildPalette() {
-    DestroyPalette();
+    // 重建期间暂不立刻销毁旧 HFONT，等控件完成 WM_SETFONT 切换后再由 ReleaseOldFonts 释放
+    DestroyPalette(/*deferFonts=*/true);
     const bool systemDark = !SystemUsesLightTheme();
     s.pal.dark = s.mode == Mode::Dark || (s.mode == Mode::System && systemDark);
     s.pal.highContrast = SystemHighContrast();
@@ -383,8 +383,16 @@ bool Init(HWND hwnd) {
     return true;
 }
 
+void ReleaseOldFonts() {
+    for (HFONT f : s.retiredFonts) {
+        if (f) DeleteObject(f);
+    }
+    s.retiredFonts.clear();
+}
+
 void Shutdown() {
-    DestroyPalette();
+    DestroyPalette(/*deferFonts=*/false);
+    ReleaseOldFonts();
     for (auto& kv : s.solidBrushes) DeleteObject(kv.second);
     s.solidBrushes.clear();
     if (s.flushMenuThemes) s.flushMenuThemes();
@@ -450,8 +458,6 @@ void SetMode(Mode mode) {
     if (s.mode == mode) return;
     s.mode = mode;
     SaveModePreference(mode);
-    BuildPalette();
-    if (s.flushMenuThemes) s.flushMenuThemes();   // 已打开的菜单/下拉重新取色
 }
 bool HighContrast() { return s.pal.highContrast; }
 int Dpi() { return s.pal.dpi > 0 ? s.pal.dpi : 96; }

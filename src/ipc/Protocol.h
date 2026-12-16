@@ -3,6 +3,7 @@
 //   [4 字节 little-endian 长度][JSON 正文]
 // 第一帧必须是 hello，版本不匹配即断连 —— 用户升级后旧 worker 残留是最常见的协议错位来源。
 #include <windows.h>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -35,7 +36,6 @@ enum class IpcOp {
 
 const char* OpName(IpcOp op);
 IpcOp       ParseOp(const std::string& name);
-bool        IsDangerousOp(IpcOp op);
 
 // 启动上下文只属于 worker 进程，不进请求体
 struct WorkerContext {
@@ -56,6 +56,7 @@ struct IpcRequest {
     bool                     reboot = false;
     bool                     quiet  = false;
     std::string              caller = "GUI";
+    std::string              lang;          // 可选界面语言标签（"zh-CN"/"en" 等），供 worker 实时同步语言
 };
 
 std::string EncodeRequest(const IpcRequest& req);
@@ -66,10 +67,13 @@ bool ReadFrame(HANDLE pipe, std::string* json, DWORD timeoutMs);
 bool WriteFrame(HANDLE pipe, const std::string& json, DWORD timeoutMs = kDefaultIoTimeoutMs);
 
 const char* StateToken(OccupancyState s);
-const char* OpCodeName(IpcOp op);
 
-// 复用给 UI 与 CLI 的序列化
+// 复用给 UI / CLI / Worker 的序列化、退出码映射与交互式确认框
 namespace proto {
+
+int ExitCodeFromBatch(const BatchResult& batch);
+json::Value BatchResultToJson(uint64_t id, const BatchResult& batch, int exitCode, bool includeId = true);
+bool ShowInteractiveConfirmDialog(const ConfirmRequest& req, const std::atomic<bool>* cancel = nullptr);
 
 json::Value ReportToJson(const FileReport& rep);
 json::Value ItemResultToJson(const ItemResult& r);

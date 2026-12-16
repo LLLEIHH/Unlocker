@@ -10,6 +10,7 @@
 #include "core/HandleScanner.h"
 #include "core/PathResolver.h"
 #include "core/PolicyGuard.h"
+#include "core/Privilege.h"
 
 namespace ul {
 namespace {
@@ -28,24 +29,6 @@ const wchar_t* kConfirmProc[] = { L"svchost.exe", L"explorer.exe" };
 std::wstring BaseName(const std::wstring& path) {
     const size_t pos = path.find_last_of(L'\\');
     return pos == std::wstring::npos ? path : path.substr(pos + 1);
-}
-
-std::wstring QueryImagePath(HANDLE h) {
-    if (!h) return {};
-    wchar_t stackBuf[512];
-    DWORD len = static_cast<DWORD>(std::size(stackBuf));
-    if (QueryFullProcessImageNameW(h, 0, stackBuf, &len)) {
-        return std::wstring(stackBuf, len);
-    }
-    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-        std::wstring heap(32768, L'\0');
-        DWORD len2 = static_cast<DWORD>(heap.size());
-        if (QueryFullProcessImageNameW(h, 0, heap.data(), &len2)) {
-            heap.resize(len2);
-            return heap;
-        }
-    }
-    return {};
 }
 
 }  // namespace
@@ -96,7 +79,7 @@ bool LockBreaker::CloseRemoteHandle(DWORD pid, HANDLE hRemote) {
         SetLastError(ERROR_ACCESS_DENIED);
         return false;
     }
-    const std::wstring img = QueryImagePath(hProc);
+    const std::wstring img = QueryProcessImagePath(hProc);
     if (img.empty() || IsHardDenyProcessName(BaseName(img)) ||
         PolicyGuard::EvaluateProcess(img, pid).Denied()) {
         CloseHandle(hProc);
@@ -118,17 +101,19 @@ bool LockBreaker::CloseRemoteHandle(DWORD pid, HANDLE hRemote) {
 
 int LockBreaker::CloseHandlesForPath(const std::wstring& path, int rounds,
                                      std::vector<DWORD>* touchedPids, DWORD* lastError,
-                                     bool includeDescendants) {
+                                     bool includeDescendants, std::atomic<bool>* cancel) {
     int closed = 0;
     if (lastError) *lastError = ERROR_SUCCESS;
 
     for (int round = 0; round < rounds; ++round) {
+        if (cancel && cancel->load(std::memory_order_acquire)) break;
         std::vector<DWORD> skipped;
-        auto owners = HandleScanner::FindOwners(path, &skipped, nullptr, includeDescendants);
-        if (owners.empty()) break;
+        auto owners = HandleScanner::FindOwners(path, &skipped, cancel, includeDescendants);
+        if (owners.empty() || (cancel && cancel->load(std::memory_order_acquire))) break;
 
         int closedThisRound = 0;
         for (const auto& o : owners) {
+            if (cancel && cancel->load(std::memory_order_acquire)) break;
             if (o.proc.pid == 0 || o.proc.pid == 4 || IsHardDenyProcessName(o.proc.name) ||
                 (!o.proc.fullPath.empty() && PolicyGuard::EvaluateProcess(o.proc.fullPath, o.proc.pid).Denied())) {
                 LogW(L"跳过受保护系统进程的句柄关闭：" + o.proc.name + L" (PID " + std::to_wstring(o.proc.pid) + L")");
@@ -176,7 +161,7 @@ bool LockBreaker::IsCriticalProcessHandle(HANDLE hProc) {
 std::wstring LockBreaker::ProcessBaseName(DWORD pid) {
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) return {};
-    const std::wstring path = QueryImagePath(h);
+    const std::wstring path = QueryProcessImagePath(h);
     CloseHandle(h);
     return path.empty() ? std::wstring() : BaseName(path);
 }
@@ -191,7 +176,7 @@ std::vector<std::wstring> LockBreaker::DescribeProcesses(const std::vector<DWORD
             out.push_back(L"PID " + std::to_wstring(pid) + L"（无法读取进程信息）");
             continue;
         }
-        const std::wstring path = QueryImagePath(h);
+        const std::wstring path = QueryProcessImagePath(h);
         CloseHandle(h);
         out.push_back((path.empty() ? std::wstring(L"[未知进程]") : BaseName(path)) +
                       L" (PID " + std::to_wstring(pid) + L")");
@@ -242,7 +227,7 @@ KillCheckResult LockBreaker::InspectProcessForKill(DWORD pid, const std::wstring
         return r;
     }
 
-    const std::wstring fullPath = QueryImagePath(h);
+    const std::wstring fullPath = QueryProcessImagePath(h);
     const bool isCritical = IsCriticalProcessHandle(h);
     CloseHandle(h);
 
@@ -289,7 +274,12 @@ KillCheckResult LockBreaker::InspectProcessForKill(DWORD pid, const std::wstring
         return r;
     }
 
-    r.highRiskProc = IsConfirmProcessName(r.name);
+    // svchost/explorer 或 Windows 系统目录下的进程（BL-016 / 无法解析真身）统一列为高危确认进程；
+    // Program Files 下的常规第三方应用（BL-017）是文件删改规则，不当作系统进程。
+    const std::wstring ruleName = PolicyGuard::RuleName(policy.ruleId);
+    const bool policyConfirmProc = policy.NeedsConfirm() && ruleName != L"BL-017";
+    r.highRiskProc = IsConfirmProcessName(r.name) || policyConfirmProc;
+    if (policyConfirmProc) r.rule = ruleName;
     r.allowed = true;
     return r;
 }
@@ -330,7 +320,7 @@ bool LockBreaker::KillProcessVerified(DWORD pid, const std::wstring& expectedIma
             if (message) *message = L"该进程受系统保护（无法读取映像路径），拒绝结束它。";
             return false;
         }
-        const std::wstring name = BaseName(QueryImagePath(probe));
+        const std::wstring name = BaseName(QueryProcessImagePath(probe));
         CloseHandle(probe);
         if (message) {
             *message = (name.empty() ? L"无法打开进程" : (name + L" 无法打开")) +
@@ -339,7 +329,7 @@ bool LockBreaker::KillProcessVerified(DWORD pid, const std::wstring& expectedIma
         return false;
     }
 
-    const std::wstring fullPath = QueryImagePath(h);
+    const std::wstring fullPath = QueryProcessImagePath(h);
     if (fullPath.empty()) {
         CloseHandle(h);
         if (policyDenied) *policyDenied = true;
@@ -412,6 +402,10 @@ bool LockBreaker::KillProcessVerified(DWORD pid, const std::wstring& expectedIma
 }
 
 bool LockBreaker::KillProcess(DWORD pid, bool confirmed, std::wstring* message) {
+    if (PolicyGuard::FailClosed()) {
+        if (message) *message = L"规则表自检失败：已进入保护模式，拒绝终止任何进程。";
+        return false;
+    }
     if (pid == 0 || pid == 4) {
         if (message) *message = L"不能结束内核系统进程。";
         return false;
@@ -431,7 +425,7 @@ bool LockBreaker::KillProcess(DWORD pid, bool confirmed, std::wstring* message) 
             if (message) *message = L"该进程受系统保护（无法读取映像路径），拒绝结束它。";
             return false;
         }
-        const std::wstring name = BaseName(QueryImagePath(probe));
+        const std::wstring name = BaseName(QueryProcessImagePath(probe));
         CloseHandle(probe);
         if (message) {
             *message = (name.empty() ? L"无法打开进程" : (name + L" 无法打开")) +
@@ -440,7 +434,7 @@ bool LockBreaker::KillProcess(DWORD pid, bool confirmed, std::wstring* message) 
         return false;
     }
 
-    const std::wstring fullPath = QueryImagePath(h);
+    const std::wstring fullPath = QueryProcessImagePath(h);
     if (fullPath.empty()) {
         CloseHandle(h);
         if (message) *message = L"该进程受系统保护（无法读取映像路径），拒绝结束它。";
@@ -474,13 +468,17 @@ bool LockBreaker::KillProcess(DWORD pid, bool confirmed, std::wstring* message) 
         if (message) {
             *message = name + L" 属于系统关键进程，结束它会导致系统蓝屏或立即重启。此规则为内置保护，无法关闭。";
         }
+        LogAudit(L"DENY", L"CRITICAL-PROC", fullPath, fullPath, L"KillProcess", L"core");
         return false;
     }
 
-    if (IsConfirmProcessName(name) && !confirmed) {
+    const bool requiresConfirm =
+        IsConfirmProcessName(name) ||
+        (policy.NeedsConfirm() && PolicyGuard::RuleName(policy.ruleId) != L"BL-017");
+    if (requiresConfirm && !confirmed) {
         CloseHandle(h);
         if (message) {
-            *message = name + L" 承载系统服务或桌面外壳，结束它会连带停掉同组服务。请确认后重试。";
+            *message = name + L" 属于系统服务、桌面外壳或系统目录进程，结束它可能影响系统稳定。请确认后重试。";
         }
         return false;
     }
@@ -491,10 +489,12 @@ bool LockBreaker::KillProcess(DWORD pid, bool confirmed, std::wstring* message) 
     CloseHandle(h);
 
     if (!ok) {
+        LogAudit(L"FAIL", L"KILL-PROC", fullPath, fullPath, L"KillProcess", L"core");
         if (message) *message = name + L" 终止失败：" + ErrorWithCode(e);
         return false;
     }
     LogI(L"已终止进程 " + name + L" (PID " + std::to_wstring(pid) + L")");
+    LogAudit(L"ALLOW", L"KILL-PROC", fullPath, fullPath, L"KillProcess", L"core");
     if (message) *message = L"已终止 " + name + L" (PID " + std::to_wstring(pid) + L")";
     return true;
 }

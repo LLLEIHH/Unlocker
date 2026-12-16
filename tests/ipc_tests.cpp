@@ -312,6 +312,53 @@ int wmain() {
                       static_cast<int>(cancelAck.GetNumber("id", 0)) == 6,
                   L"cancel 帧即时响应");
 
+            // 空 items 的写操作应返回 kExitBadArgs 而非 ok=true
+            {
+                IpcRequest emptyDel;
+                emptyDel.id = 8;
+                emptyDel.op = IpcOp::Delete;
+                SendRaw(srv.client, EncodeRequest(emptyDel));
+                json::Value emptyResp;
+                const bool gotEmpty = Recv(srv.client, &emptyResp);
+                Check(gotEmpty && !emptyResp.GetBool("ok", true) &&
+                          static_cast<int>(emptyResp.GetNumber("code", 0)) == kExitBadArgs,
+                      L"空 items 的写操作请求返回 kExitBadArgs");
+            }
+
+            // 语言同步校验：worker 根据请求里的 lang 字段实时切换响应文案语言
+            {
+                const std::wstring langProbe = TempFile(L"ipc_lang_probe.txt");
+                HANDLE lf = CreateFileW(langProbe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+                if (lf != INVALID_HANDLE_VALUE) CloseHandle(lf);
+
+                auto scanStateText = [&](uint64_t id, const std::string& langTag) -> std::string {
+                    IpcRequest sr;
+                    sr.id = id;
+                    sr.op = IpcOp::Scan;
+                    sr.lang = langTag;
+                    sr.items.push_back(langProbe);
+                    SendRaw(srv.client, EncodeRequest(sr));
+                    json::Value resp;
+                    for (int i = 0; i < 16; ++i) {
+                        if (!Recv(srv.client, &resp)) break;
+                        if (resp.GetString("evt") == "progress") continue;
+                        const json::Value* arr = resp.Find("results");
+                        if (arr && arr->type == json::Value::Type::Array && !arr->arr.empty()) {
+                            return arr->arr[0].GetString("stateText");
+                        }
+                        break;
+                    }
+                    return {};
+                };
+
+                const std::string enState = scanStateText(9, "en");
+                const std::string zhState = scanStateText(10, "zh-CN");
+                Check(enState == "Ready" && zhState == Utf16ToUtf8(L"可操作"),
+                      L"worker 按请求 lang 字段实时同步界面语言（en <-> zh-CN）",
+                      Utf8ToUtf16(enState + " / " + zhState));
+                DeleteFileW(langProbe.c_str());
+            }
+
             // 未知 op：拒绝并断连
             json::Value bad = json::Value::MakeObject();
             bad.Set("id", json::Value::MakeNumber(5));
@@ -381,6 +428,129 @@ int wmain() {
         deep.append(100, ']');
         Check(!json::Parse(deep, &v, &err),
               L"JSON 拒绝超过深度上限的嵌套输入");
+    }
+
+    // ---------------- 用例 5：任务运行期间超过空闲超时不得误断连，真正空闲后应自退
+    {
+        PipeServer::SetIdleTimeoutForTest(120);
+        TestServer srv;
+        if (srv.Start()) {
+            SendRaw(srv.client, json::Dump(MakeHello(1, kProtocolVersion)));
+            json::Value ack;
+            Recv(srv.client, &ack);
+
+            // 构造一次扫描耗时 > 120ms 的请求，验证 opActive 阻止空闲超时踢掉连接
+            const std::wstring target = TempFile(L"idle_active.txt");
+            HANDLE f = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+
+            IpcRequest sr;
+            sr.id = 77;
+            sr.op = IpcOp::Scan;
+            for (int i = 0; i < 6; ++i) sr.items.push_back(target);
+            SendRaw(srv.client, EncodeRequest(sr));
+
+            json::Value resp;
+            bool gotScanFinal = false;
+            for (int i = 0; i < 32; ++i) {
+                if (!Recv(srv.client, &resp, 15000)) break;
+                if (resp.GetString("evt") == "progress") continue;
+                gotScanFinal = (static_cast<int>(resp.GetNumber("id", 0)) == 77 &&
+                                resp.GetBool("ok", false));
+                break;
+            }
+            Check(gotScanFinal, L"worker 在任务耗时超过空闲阈值期间不被误判空闲断连");
+
+            // 真正空闲超过 120ms 后，worker 应主动退出并断开管道
+            Sleep(350);
+            std::string dummy;
+            const bool idleExited = !ReadFrame(srv.client, &dummy, 1500);
+            Check(idleExited, L"worker 在真正空闲超时后正常自退");
+
+            DeleteFileW(target.c_str());
+            CloseHandle(srv.client);
+            srv.client = nullptr;
+            srv.Stop(nullptr);
+        }
+        PipeServer::SetIdleTimeoutForTest(0);
+    }
+
+    // ---------------- 用例 6：PipeClient 取消后拒绝拉起新 worker / 发请求
+    {
+        PipeClient client;
+        client.CancelActiveIo();
+        std::wstring cerr;
+        const bool started = client.EnsureStarted(&cerr);
+        Check(!started, L"PipeClient::CancelActiveIo 后不再拉起 worker", cerr);
+    }
+
+    // ---------------- 用例 7：运行中 EXE 的映像映射扫描与非强制 Unlock 不误报成功
+    {
+        const std::wstring srcExe = PathResolver::SelfDir() + L"\\MakeLock.exe";
+        const std::wstring runExe = TempFile(L"RunningProbe.exe");
+        const std::wstring dummyTarget = TempFile(L"running_probe_lock.txt");
+        DeleteFileW(runExe.c_str());
+        DeleteFileW(dummyTarget.c_str());
+        HANDLE df = CreateFileW(dummyTarget.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (df != INVALID_HANDLE_VALUE) CloseHandle(df);
+
+        if (CopyFileW(srcExe.c_str(), runExe.c_str(), FALSE)) {
+            std::wstring cmd = L"\"" + runExe + L"\" \"" + dummyTarget + L"\" 15";
+            std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+            cmdBuf.push_back(L'\0');
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                Sleep(300);
+
+                FileReport rep = HandleScanner::Scan(runExe, ScanOptions{ false, true });
+                bool sawPid = false;
+                for (const auto& ow : rep.owners) {
+                    if (ow.proc.pid == pi.dwProcessId && ow.isImageMapping) sawPid = true;
+                }
+                Check(rep.state == OccupancyState::ImageMapped && sawPid,
+                      L"运行中 EXE 扫描识别为 ImageMapped 并列出进程");
+
+                ApplyOptions uopts;
+                uopts.quiet = true;
+                uopts.force = false;
+                BatchResult br = FileOps::Unlock({runExe}, uopts, nullptr);
+                Check(br.failCount == 1 && !br.items.empty() && !br.items.front().ok &&
+                          br.items.front().code == ERROR_SHARING_VIOLATION,
+                      L"无 --force 解锁运行中 EXE 不再误报成功（返回 ERROR_SHARING_VIOLATION）");
+
+                TerminateProcess(pi.hProcess, 0);
+                WaitForSingleObject(pi.hProcess, 3000);
+                CloseHandle(pi.hProcess);
+            }
+            DeleteFileW(runExe.c_str());
+        }
+        DeleteFileW(dummyTarget.c_str());
+    }
+
+    // ---------------- 用例 8：ReportToJson 同 PID 聚合保留 image 标记
+    {
+        FileReport rep;
+        rep.path = L"C:\\Temp\\demo.dll";
+        rep.canonical = rep.path;
+        rep.state = OccupancyState::ImageMapped;
+        HandleOwner o1;
+        o1.proc.pid = 9999;
+        o1.proc.name = L"demo.exe";
+        o1.proc.handleCount = 2;
+        o1.isImageMapping = false;
+        HandleOwner o2 = o1;
+        o2.isImageMapping = true;
+        rep.owners.push_back(o1);
+        rep.owners.push_back(o2);
+        json::Value j = proto::ReportToJson(rep);
+        const json::Value* owners = j.Find("owners");
+        const bool mergedImage = owners && owners->type == json::Value::Type::Array &&
+                                 owners->arr.size() == 1 && owners->arr[0].GetBool("image", false);
+        Check(mergedImage, L"proto::ReportToJson 同 PID 聚合保留 image=true 标记");
     }
 
     wprintf(L"\n=== 结果: %d 通过, %d 失败 ===\n", g_pass, g_fail);

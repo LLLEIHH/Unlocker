@@ -9,6 +9,7 @@
 //   普通失败             -> 记录并继续，最后统一汇报
 //   先遍历预检、再统一执行，不做「边遍历边删」——否则确认框就成了通知。
 #include <windows.h>
+#include <atomic>
 #include <functional>
 #include <string>
 #include <vector>
@@ -19,8 +20,9 @@ struct ApplyOptions {
     bool         force        = false;   // --force：只允许杀进程，不等于无视黑名单
     bool         allowReboot  = false;   // --reboot：失败时排队到重启
     bool         quiet        = false;   // --quiet：不弹任何框（含 Confirm）
-    bool         elevated     = false;   // 当前进程是否高完整性
-    std::wstring caller       = L"GUI";  // GUI / CLI / Shell，写审计日志用
+    bool               elevated     = false;   // 当前进程是否高完整性
+    std::wstring       caller       = L"GUI";  // GUI / CLI / Shell，写审计日志用
+    std::atomic<bool>* cancel       = nullptr; // 可选取消令牌（退出窗口或 IPC Cancel 时置 true）
 };
 
 struct ItemResult {

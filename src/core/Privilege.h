@@ -30,4 +30,7 @@ std::wstring UserSidStringOfProcess(DWORD pid);
 // 进程创建时间（100ns，FILETIME 合并），用于三重身份校验防 PID 复用
 bool GetProcessCreationTime(DWORD pid, unsigned long long* out);
 
+// 通过已打开的进程句柄（需 PROCESS_QUERY_LIMITED_INFORMATION）读取完整 Win32 映像路径
+std::wstring QueryProcessImagePath(HANDLE hProc);
+
 }  // namespace ul

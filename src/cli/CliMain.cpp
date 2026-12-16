@@ -58,12 +58,29 @@ void Out(const std::wstring& s) {
     }
 }
 
-// 已经是 UTF-8 的载荷（例如 JSON）直接原样写出
+// 已经是 UTF-8 的载荷（例如 JSON）：重定向到管道/文件时原样写出 UTF-8；
+// 交互式控制台下（如中文 CP936）转 UTF-16 走 WriteConsoleW，避免终端中文乱码。
 void Out(const std::string& s) {
     HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
     if (!h || h == INVALID_HANDLE_VALUE) return;
+    DWORD mode = 0;
+    if (GetConsoleMode(h, &mode)) {
+        const std::wstring w = Utf8ToUtf16(s);
+        DWORD written = 0;
+        WriteConsoleW(h, w.c_str(), static_cast<DWORD>(w.size()), &written, nullptr);
+        return;
+    }
     DWORD w = 0;
     WriteFile(h, s.data(), static_cast<DWORD>(s.size()), &w, nullptr);
+}
+
+std::wstring SanitizeCliArg(std::wstring a) {
+    if (a.size() == 3 &&
+        ((a[0] >= L'A' && a[0] <= L'Z') || (a[0] >= L'a' && a[0] <= L'z')) &&
+        a[1] == L':' && a[2] == L'"') {
+        a[2] = L'\\';
+    }
+    return a;
 }
 
 void EmitError(bool asJson, int code, const std::wstring& msg, const std::wstring& rule = L"") {
@@ -119,18 +136,6 @@ void PrintItemHuman(const ItemResult& r) {
     if (!r.message.empty()) line += L"\n         " + r.message;
     line += L"\n";
     Out(line);
-}
-
-int CliExitFromBatch(const BatchResult& b) {
-    if (b.failCount == 0 && b.skipCount == 0) return b.anyReboot ? kExitRebootRequired : kExitOk;
-    for (const auto& it : b.items) {
-        if (it.policyDenied) return kExitPolicyDenied;
-    }
-    for (const auto& it : b.items) {
-        if (it.needConfirm) return kExitNeedConfirm;
-    }
-    if (b.skipCount > 0) return kExitNeedConfirm;
-    return kExitUnlockFailed;
 }
 
 // ---------------------------------------------------------------- 右键菜单注册
@@ -270,6 +275,7 @@ bool BuildRequestFromArgs(IpcOp op, const std::vector<std::wstring>& paths, cons
     req->reboot = reboot;
     req->quiet = quiet;
     req->caller = "CLI";
+    req->lang = Utf16ToUtf8(LangTag(GetLang()));
     return true;
 }
 
@@ -344,10 +350,7 @@ int RunLocally(IpcOp op, const std::vector<std::wstring>& paths, const std::wstr
     ConfirmFn confirm;
     if (!quiet) {
         confirm = [](const ConfirmRequest& cr) -> bool {
-            std::wstring text = L"需要确认：" + cr.rule + L"\n" + cr.reason + L"\n\n";
-            text += L"将影响 " + std::to_wstring(cr.paths.size()) + L" 个对象。继续吗？";
-            return MessageBoxW(nullptr, text.c_str(), L"Unlocker 确认",
-                               MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_DEFBUTTON2) == IDYES;
+            return proto::ShowInteractiveConfirmDialog(cr);
         };
     }
 
@@ -361,21 +364,9 @@ int RunLocally(IpcOp op, const std::vector<std::wstring>& paths, const std::wstr
         default:            return kExitBadArgs;
     }
 
-    const int exitCode = CliExitFromBatch(batch);
+    const int exitCode = proto::ExitCodeFromBatch(batch);
     if (json) {
-        // 与 PipeServer::BatchToJson 保持完全一致的字段结构
-        json::Value root = json::Value::MakeObject();
-        root.Set("ok", json::Value::MakeBool(batch.failCount == 0 && batch.skipCount == 0));
-        root.Set("code", json::Value::MakeNumber(exitCode));
-        root.Set("okCount", json::Value::MakeNumber(batch.okCount));
-        root.Set("failCount", json::Value::MakeNumber(batch.failCount));
-        root.Set("skipCount", json::Value::MakeNumber(batch.skipCount));
-        root.Set("needConfirm", json::Value::MakeBool(batch.needConfirm));
-        root.Set("reboot", json::Value::MakeBool(batch.anyReboot));
-        json::Value arr = json::Value::MakeArray();
-        for (const auto& it : batch.items) arr.arr.push_back(proto::ItemResultToJson(it));
-        root.Set("results", std::move(arr));
-        Out(json::Dump(root));
+        Out(json::Dump(proto::BatchResultToJson(0, batch, exitCode, /*includeId=*/false)));
         Out(L"\n");
     } else {
         for (const auto& it : batch.items) PrintItemHuman(it);
@@ -400,24 +391,31 @@ int CliMain(int argc, wchar_t** argv) {
     LoadLangPreference();
 
     IpcOp op = IpcOp::Invalid;
+    bool opConflict = false;
+    std::wstring unknownFlag;
     std::wstring arg;
     std::vector<std::wstring> paths;
     bool force = false, reboot = false, list = false, json = false, quiet = false;
     bool install = false, uninstall = false;
 
+    auto setOp = [&](IpcOp next) {
+        if (op != IpcOp::Invalid && op != next) opConflict = true;
+        op = next;
+    };
+
     for (int i = 1; i < argc; ++i) {
         const std::wstring a = argv[i];
-        if (IsFlag(a, L"/u")) { op = IpcOp::Unlock; }
-        else if (IsFlag(a, L"/d")) { op = IpcOp::Delete; }
+        if (IsFlag(a, L"/u")) { setOp(IpcOp::Unlock); }
+        else if (IsFlag(a, L"/d")) { setOp(IpcOp::Delete); }
         else if (IsFlag(a, L"/r")) {
-            op = IpcOp::Rename;
-            if (i + 1 < argc && !IsKnownFlag(argv[i + 1])) arg = argv[++i];
+            setOp(IpcOp::Rename);
+            if (i + 1 < argc && !IsKnownFlag(argv[i + 1])) arg = SanitizeCliArg(argv[++i]);
         } else if (IsFlag(a, L"/m")) {
-            op = IpcOp::Move;
-            if (i + 1 < argc && !IsKnownFlag(argv[i + 1])) arg = argv[++i];
+            setOp(IpcOp::Move);
+            if (i + 1 < argc && !IsKnownFlag(argv[i + 1])) arg = SanitizeCliArg(argv[++i]);
         } else if (IsFlag(a, L"/c")) {
-            op = IpcOp::Copy;
-            if (i + 1 < argc && !IsKnownFlag(argv[i + 1])) arg = argv[++i];
+            setOp(IpcOp::Copy);
+            if (i + 1 < argc && !IsKnownFlag(argv[i + 1])) arg = SanitizeCliArg(argv[++i]);
         }
         else if (IsFlag(a, L"--force")) { force = true; }
         else if (IsFlag(a, L"--reboot")) { reboot = true; }
@@ -431,8 +429,19 @@ int CliMain(int argc, wchar_t** argv) {
             Out(std::wstring(L"Unlocker v") + UNLOCKER_VERSION_STR + L" (x64, protocol v" +
                 std::to_wstring(kProtocolVersion) + L")\n");
             return kExitOk;
+        } else if (a.size() >= 2 && a[0] == L'-' && a[1] == L'-') {
+            if (unknownFlag.empty()) unknownFlag = a;
         }
-        else paths.push_back(a);
+        else paths.push_back(SanitizeCliArg(a));
+    }
+
+    if (!unknownFlag.empty()) {
+        EmitError(json, kExitBadArgs, L"未知选项：" + unknownFlag);
+        return kExitBadArgs;
+    }
+    if (opConflict) {
+        EmitError(json, kExitBadArgs, L"不能同时指定多个动作参数（/u /d /r /m /c）。");
+        return kExitBadArgs;
     }
 
     if (install || uninstall) return InstallShell(install, json);
@@ -454,6 +463,10 @@ int CliMain(int argc, wchar_t** argv) {
     }
     if (paths.empty()) {
         EmitError(json, kExitBadArgs, L"缺少路径参数。");
+        return kExitBadArgs;
+    }
+    if (op == IpcOp::Rename && paths.size() > 1) {
+        EmitError(json, kExitBadArgs, L"/r 重命名一次只能指定一个目标路径。");
         return kExitBadArgs;
     }
     if ((op == IpcOp::Rename || op == IpcOp::Move || op == IpcOp::Copy) && arg.empty()) {

@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "common/ErrorMap.h"
+#include "common/Lang.h"
 #include "common/StringUtil.h"
 
 namespace ul {
@@ -110,21 +111,6 @@ IpcOp ParseOp(const std::string& name) {
     return IpcOp::Invalid;
 }
 
-bool IsDangerousOp(IpcOp op) {
-    switch (op) {
-        case IpcOp::Unlock:
-        case IpcOp::Delete:
-        case IpcOp::Rename:
-        case IpcOp::Move:
-        case IpcOp::Copy:
-        case IpcOp::Reboot:
-        case IpcOp::Kill:
-            return true;
-        default:
-            return false;
-    }
-}
-
 std::string EncodeRequest(const IpcRequest& req) {
     json::Value root = json::Value::MakeObject();
     root.Set("id", json::Value::MakeNumber(static_cast<double>(req.id)));
@@ -146,6 +132,7 @@ std::string EncodeRequest(const IpcRequest& req) {
     if (req.reboot) root.Set("reboot", json::Value::MakeBool(true));
     if (req.quiet)  root.Set("quiet", json::Value::MakeBool(true));
     if (!req.caller.empty()) root.Set("caller", json::Value::MakeString(req.caller));
+    if (!req.lang.empty()) root.Set("lang", json::Value::MakeString(req.lang));
     return json::Dump(root);
 }
 
@@ -172,6 +159,7 @@ bool DecodeRequest(const std::string& text, IpcRequest* req, std::string* err) {
     req->expectedImage = Utf8ToUtf16(root.GetString("expectedImage"));
     const std::string caller = root.GetString("caller");
     if (!caller.empty()) req->caller = caller;
+    req->lang = root.GetString("lang");
 
     req->items.clear();
     const json::Value* items = root.Find("items");
@@ -254,9 +242,61 @@ const char* StateToken(OccupancyState s) {
     return "error";
 }
 
-const char* OpCodeName(IpcOp op) { return OpName(op); }
-
 namespace proto {
+
+int ExitCodeFromBatch(const BatchResult& batch) {
+    if (batch.failCount == 0 && batch.skipCount == 0) {
+        return batch.anyReboot ? kExitRebootRequired : kExitOk;
+    }
+    for (const auto& it : batch.items) {
+        if (it.policyDenied) return kExitPolicyDenied;
+    }
+    for (const auto& it : batch.items) {
+        if (it.needConfirm) return kExitNeedConfirm;
+    }
+    if (batch.skipCount > 0) return kExitNeedConfirm;
+    return kExitUnlockFailed;
+}
+
+json::Value BatchResultToJson(uint64_t id, const BatchResult& batch, int exitCode, bool includeId) {
+    json::Value root = json::Value::MakeObject();
+    if (includeId) root.Set("id", json::Value::MakeNumber(static_cast<double>(id)));
+    root.Set("ok", json::Value::MakeBool(batch.failCount == 0 && batch.skipCount == 0));
+    root.Set("code", json::Value::MakeNumber(exitCode));
+    root.Set("okCount", json::Value::MakeNumber(batch.okCount));
+    root.Set("failCount", json::Value::MakeNumber(batch.failCount));
+    root.Set("skipCount", json::Value::MakeNumber(batch.skipCount));
+    root.Set("needConfirm", json::Value::MakeBool(batch.needConfirm));
+    root.Set("reboot", json::Value::MakeBool(batch.anyReboot));
+
+    json::Value results = json::Value::MakeArray();
+    for (const auto& it : batch.items) results.arr.push_back(ItemResultToJson(it));
+    root.Set("results", std::move(results));
+    return root;
+}
+
+bool ShowInteractiveConfirmDialog(const ConfirmRequest& req, const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load(std::memory_order_acquire)) return false;
+
+    std::wstring text;
+    text += T(Str::ConfirmDlgHeader);
+    text += L"\r\n\r\n";
+    text += Tf(Str::ConfirmDlgRule, req.rule.c_str()) + L"\r\n";
+    text += Tf(Str::ConfirmDlgReason, req.reason.c_str()) + L"\r\n\r\n";
+    text += Tf(Str::ConfirmDlgAffected, req.paths.size()) + L"\r\n";
+    const size_t shown = std::min<size_t>(req.paths.size(), 8);
+    for (size_t i = 0; i < shown; ++i) text += L"  " + req.paths[i] + L"\r\n";
+    if (req.paths.size() > shown) {
+        text += Tf(Str::ConfirmDlgMore, req.paths.size() - shown) + L"\r\n";
+    }
+    text += L"\r\n";
+    text += T(Str::ConfirmDlgFooter);
+
+    const int r = MessageBoxW(nullptr, text.c_str(), T(Str::ConfirmDlgTitle),
+                              MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND | MB_DEFBUTTON2);
+    if (cancel && cancel->load(std::memory_order_acquire)) return false;
+    return r == IDYES;
+}
 
 json::Value ReportToJson(const FileReport& rep) {
     json::Value o = json::Value::MakeObject();
@@ -281,9 +321,12 @@ json::Value ReportToJson(const FileReport& rep) {
             if (seen[i] == ow.proc.pid) { dupIdx = i; break; }
         }
         if (dupIdx != static_cast<size_t>(-1)) {
-            // 同一进程既占目标又占子项时，优先让 UI 看到「子项」这条更具体的信息
+            // 同一进程既占目标又占子项/映像映射时，合并保留子项与映像标记
             if (!ow.viaPath.empty() && owners.arr[dupIdx].GetString("via").empty()) {
                 owners.arr[dupIdx].Set("via", json::Value::MakeString(Utf16ToUtf8(ow.viaPath)));
+            }
+            if (ow.isImageMapping) {
+                owners.arr[dupIdx].Set("image", json::Value::MakeBool(true));
             }
             continue;   // 进程维度聚合：同进程多句柄只出一行，数量在 handles 里
         }

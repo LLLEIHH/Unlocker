@@ -46,6 +46,16 @@ Lang GetLang() { return g_lang.load(std::memory_order_relaxed); }
 
 void SetLang(Lang lang) { g_lang.store(lang, std::memory_order_relaxed); }
 
+bool SetLangByTag(const std::wstring& tag) {
+    if (tag.empty()) return false;
+    if (_wcsicmp(tag.c_str(), L"en") == 0) {
+        SetLang(Lang::En);
+        return true;
+    }
+    SetLang(FromTag(tag));
+    return true;
+}
+
 Lang DetectSystemLang() {
     // GetUserPreferredUILanguages 比 GetSystemDefaultUILanguage 更贴「用户实际看到的界面语言」
     // （用户在「语言首选项」里调整的顺序会被尊重）。名称形如 "zh-Hant-TW"、"en-US"。

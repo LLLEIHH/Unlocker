@@ -155,11 +155,36 @@ enum class Str : int {
     KillConfirmReason,
     KillHighRiskWarning,
     DlgKillCancelled,
+    MenuLocateFile,
+    MenuCopyFilePath,
+    MenuRemoveFromList,
+    MenuClearList,
+    PickFileTitle,
+    PickFolderTitle,
+    FilterAllFiles,
+    FilterDrivers,
+    BtnOk,
+    BtnCancel,
+    RenamePromptFile,
+    RenamePromptDir,
+    ErrRenameEmpty,
+    ErrRenameTrailing,
+    ErrRenameIllegalChar,
+    ErrRenameReserved,
+    ConfirmDlgTitle,
+    ConfirmDlgHeader,
+    ConfirmDlgRule,
+    ConfirmDlgReason,
+    ConfirmDlgAffected,
+    ConfirmDlgMore,
+    ConfirmDlgFooter,
+    DlgDeniedMore,
     Count
 };
 
 Lang GetLang();
 void SetLang(Lang lang);
+bool SetLangByTag(const std::wstring& tag);
 
 // 系统首选 UI 语言 → 界面语言。zh-Hant 按地区细分到台/港/澳，其余中文用简体，非中文用英文。
 Lang DetectSystemLang();
