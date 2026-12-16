@@ -773,18 +773,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_RENAME: {
                     auto sel = SelectedItems();
                     UiItem* target = nullptr;
-                    int denied = 0;
+                    std::vector<const UiItem*> deniedItems;
                     for (auto* it : sel) {
                         if (!it) continue;
-                        if (it->verdict == Verdict::Deny) { ++denied; continue; }
+                        if (it->verdict == Verdict::Deny) { deniedItems.push_back(it); continue; }
                         if (it->state == OccupancyState::NotFound) continue;
                         target = it;
                         break;
                     }
                     if (!target) {
-                        MessageBoxW(hwnd,
-                                    denied ? T(Str::DlgNoTargetsDenied) : T(Str::DlgNoTargets),
-                                    L"Unlocker", MB_ICONINFORMATION | MB_OK);
+                        if (!deniedItems.empty()) {
+                            ShowDeniedTargetsDialog(hwnd, IpcOp::Rename, deniedItems);
+                        } else {
+                            MessageBoxW(hwnd, T(Str::DlgNoTargets), L"Unlocker", MB_ICONINFORMATION | MB_OK);
+                        }
                         return 0;
                     }
                     const std::wstring targetPath = target->path;

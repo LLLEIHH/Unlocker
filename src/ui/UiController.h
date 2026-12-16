@@ -27,6 +27,7 @@ void ApplyOpResult(UiApp& app, const UiViewHooks& view, const OpDone& done);
 void StartOpForPaths(UiApp& app, const UiViewHooks& view, IpcOp op, const std::wstring& arg,
                      const std::vector<std::wstring>& paths);
 void StartOp(UiApp& app, const UiViewHooks& view, IpcOp op, const std::wstring& arg);
+void ShowDeniedTargetsDialog(HWND hwnd, IpcOp op, const std::vector<const UiItem*>& deniedItems);
 void StartKillProcess(UiApp& app, const UiViewHooks& view, const UiOwner& owner,
                       const std::vector<std::wstring>& relatedPaths);
 

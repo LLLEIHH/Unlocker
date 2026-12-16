@@ -503,23 +503,73 @@ void StartOpForPaths(UiApp& app, const UiViewHooks& view, IpcOp op, const std::w
     });
 }
 
+void ShowDeniedTargetsDialog(HWND hwnd, IpcOp op, const std::vector<const UiItem*>& deniedItems) {
+    if (deniedItems.empty()) return;
+
+    const std::wstring opName = Utf8ToUtf16(OpName(op));
+    const size_t maxAudit = std::min<size_t>(deniedItems.size(), 20);
+    for (size_t i = 0; i < maxAudit; ++i) {
+        const UiItem* it = deniedItems[i];
+        if (!it) continue;
+        LogAudit(L"DENY", it->rule.empty() ? L"BL-000" : it->rule, it->path,
+                 it->canonical, opName, L"GUI");
+    }
+
+    std::wstring text = T(Str::DlgNoTargetsDenied);
+    text += L"\n";
+    const size_t shown = std::min<size_t>(deniedItems.size(), 5);
+    for (size_t i = 0; i < shown; ++i) {
+        const UiItem* it = deniedItems[i];
+        if (!it) continue;
+        text += L"\n";
+        if (!it->rule.empty()) {
+            text += it->rule;
+            text += L" · ";
+        }
+        text += it->canonical.empty() ? it->path : it->canonical;
+        if (!it->reason.empty()) {
+            text += L"\n    ";
+            text += it->reason;
+        }
+    }
+    if (deniedItems.size() > shown) {
+        text += L"\n…（另有 " + std::to_wstring(deniedItems.size() - shown) + L" 项被拦截）";
+    }
+    text += L"\n";
+    text += T(Str::DlgDeniedFooter);
+
+    MessageBoxW(hwnd, text.c_str(), L"Unlocker", MB_ICONWARNING | MB_OK);
+}
+
 void StartOp(UiApp& app, const UiViewHooks& view, IpcOp op, const std::wstring& arg) {
     if (app.busy) return;
 
     auto targets = view.selectedItems ? view.selectedItems() : std::vector<UiItem*>{};
     std::vector<std::wstring> paths;
-    int denied = 0;
+    std::vector<const UiItem*> deniedItems;
     for (auto* it : targets) {
         if (!it) continue;
-        if (it->verdict == Verdict::Deny) { ++denied; continue; }
+        if (it->verdict == Verdict::Deny) { deniedItems.push_back(it); continue; }
         if (it->state == OccupancyState::NotFound) continue;
         paths.push_back(it->path);
     }
     if (paths.empty()) {
-        MessageBoxW(app.hwnd,
-                    denied ? T(Str::DlgNoTargetsDenied) : T(Str::DlgNoTargets),
-                    L"Unlocker", MB_ICONINFORMATION | MB_OK);
+        if (!deniedItems.empty()) {
+            ShowDeniedTargetsDialog(app.hwnd, op, deniedItems);
+        } else {
+            MessageBoxW(app.hwnd, T(Str::DlgNoTargets), L"Unlocker", MB_ICONINFORMATION | MB_OK);
+        }
         return;
+    }
+
+    if (!deniedItems.empty()) {
+        const std::wstring opName = Utf8ToUtf16(OpName(op));
+        const size_t maxAudit = std::min<size_t>(deniedItems.size(), 20);
+        for (size_t i = 0; i < maxAudit; ++i) {
+            const UiItem* it = deniedItems[i];
+            LogAudit(L"DENY", it->rule.empty() ? L"BL-000" : it->rule, it->path,
+                     it->canonical, opName, L"GUI");
+        }
     }
 
     StartOpForPaths(app, view, op, arg, paths);

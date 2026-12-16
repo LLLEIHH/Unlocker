@@ -268,7 +268,17 @@ void MatchCandidate(const std::wstring& cand, Accum& acc) {
                         const std::wstring full = root + tail;
                         if (cand == full) { hit = true; break; }
                         if (row.verdict == Verdict::Deny && IsStrictAncestorOf(cand, full)) {
-                            ancestorHit = true;
+                            // 仅当该卷上确实存在（或无权限确认不存在）对应受保护文件时，才把祖先目录升级为 Deny，
+                            // 避免非系统盘普通的 D:\Boot 目录被误判为包含 Boot\BCD 而永久拦截。
+                            const DWORD attr = GetFileAttributesW(full.c_str());
+                            const DWORD err  = attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+                            const bool definitelyAbsent =
+                                attr == INVALID_FILE_ATTRIBUTES &&
+                                (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ||
+                                 err == ERROR_NOT_READY || err == ERROR_INVALID_DRIVE);
+                            if (!definitelyAbsent) {
+                                ancestorHit = true;
+                            }
                         }
                     }
                 } else {
@@ -304,9 +314,10 @@ void MatchCandidate(const std::wstring& cand, Accum& acc) {
                 hit = IsProtectedPartition(cand);
                 break;
             case MatchType::Self:
+                // 仅保护本程序自身 exe 及其所在目录本身（与严格祖先目录），
+                // 绝不把同目录下的兄弟文件/子目录（例如单文件版放在桌面或下载目录时的用户文件）一并封锁。
                 hit = (!g_state.selfExeKey.empty() && cand == g_state.selfExeKey) ||
-                      (!g_state.selfDirKey.empty() &&
-                       (cand == g_state.selfDirKey || IStartsWith(cand, g_state.selfDirKey + L"\\")));
+                      (!g_state.selfDirKey.empty() && cand == g_state.selfDirKey);
                 if (!hit && !g_state.selfDirKey.empty() && IsStrictAncestorOf(cand, g_state.selfDirKey)) {
                     ancestorHit = true;
                 }
@@ -822,15 +833,32 @@ PolicyResult PolicyGuard::EvaluateProcess(const std::wstring& imageFullPath, DWO
         const bool isSelfExe = !g_state.selfExeKey.empty() && upperCanon == g_state.selfExeKey;
         if (!isSelfExe) {
             std::wstring idKey;
-            const bool isSelfHardLink = !g_state.hardDeniedIds.empty() &&
+            const bool isHardDeniedId = !g_state.hardDeniedIds.empty() &&
                                         GetFileIdKey(pr.canonical, &idKey) &&
                                         g_state.hardDeniedIds.count(idKey) != 0;
-            if (!isSelfHardLink) {
+            if (!isHardDeniedId) {
                 pr.verdict = Verdict::Allow;
                 pr.ruleId = RuleId::BL_NONE;
                 pr.severity = Severity::Info;
                 pr.reason.clear();
             }
+        }
+    }
+    // BL-019 保护 SysWOW64 目录不被删除，但不应把该目录下的普通 32 位进程
+    // （如 dllhost.exe / prevhost.exe / notepad.exe / svchost.exe）一刀切硬禁，
+    // 使其与 System32 下的 64 位同名进程（Confirm）保持一致；真正关键进程仍由
+    // ProcessBreakOnTermination 与 kHardDenyProc 硬性拦截。
+    if (pr.Denied() && pr.ruleId == RuleId::BL_019) {
+        std::shared_lock<std::shared_mutex> lk(g_mutex);
+        std::wstring idKey;
+        const bool isHardDeniedId = !g_state.hardDeniedIds.empty() &&
+                                    GetFileIdKey(pr.canonical, &idKey) &&
+                                    g_state.hardDeniedIds.count(idKey) != 0;
+        if (!isHardDeniedId) {
+            pr.verdict = Verdict::Confirm;
+            pr.ruleId = RuleId::BL_016;
+            pr.severity = Severity::High;
+            pr.reason = L"系统目录下的进程，请确认操作不会影响系统运行";
         }
     }
     return pr;

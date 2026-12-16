@@ -211,9 +211,65 @@ int wmain() {
         Check(!r.Denied(), L"BL-012 不误伤 System Volume Information2", Describe(r));
     }
 
-    // BL-014：程序所在目录自身与祖先目录均须拦截
+    // BL-014：程序自身、所在目录及严格祖先须拦截，但同目录下的兄弟文件与子目录必须放行
+    ExpectVerdict(PathResolver::SelfExePath(), Verdict::Deny, L"BL-014",
+                  L"BL-014 程序自身 exe -> Deny BL-014");
     ExpectVerdict(PathResolver::SelfDir(), Verdict::Deny, L"BL-014",
                   L"BL-014 程序所在目录自身 -> Deny BL-014");
+    {
+        const std::wstring selfDir = PathResolver::SelfDir();
+        const size_t slash = selfDir.find_last_of(L'\\');
+        if (slash != std::wstring::npos && slash > 2) {
+            const std::wstring parentOfSelf = selfDir.substr(0, slash);
+            PolicyResult rp = PolicyGuard::Evaluate(parentOfSelf);
+            Check(rp.Denied(), L"BL-014 程序所在目录的严格祖先 -> Deny", Describe(rp));
+        }
+
+        const std::wstring sibFile = selfDir + L"\\_policy_sibling_test.psd";
+        const std::wstring sibDir  = selfDir + L"\\_policy_sibling_dir";
+        const std::wstring sibSub  = sibDir + L"\\nested.psd";
+        TouchFile(sibFile);
+        EnsureDir(sibDir);
+        TouchFile(sibSub);
+
+        ExpectVerdict(sibFile, Verdict::Allow, nullptr,
+                      L"BL-014 不误伤同目录兄弟文件（如桌面单文件版旁的 PSD）-> Allow");
+        ExpectVerdict(sibDir, Verdict::Allow, nullptr,
+                      L"BL-014 不误伤同目录兄弟子文件夹 -> Allow");
+        ExpectVerdict(sibSub, Verdict::Allow, nullptr,
+                      L"BL-014 不误伤同目录兄弟子文件夹内文件 -> Allow");
+
+        DeleteFileW(sibSub.c_str());
+        RemoveDirectoryW(sibDir.c_str());
+        DeleteFileW(sibFile.c_str());
+    }
+
+    // BL-009：Boot\BCD 本体仍硬禁，但不含 BCD 的普通 <Drive>:\Boot 目录不应被误伤
+    ExpectVerdict(L"C:\\Boot\\BCD", Verdict::Deny, L"BL-009",
+                  L"BL-009 Boot\\BCD 本体 -> Deny BL-009");
+    {
+        wchar_t drives[512]{};
+        DWORD n = GetLogicalDriveStringsW(static_cast<DWORD>(std::size(drives)), drives);
+        bool checked = false;
+        if (n > 0 && n < std::size(drives)) {
+            for (wchar_t* p = drives; *p; p += wcslen(p) + 1) {
+                const std::wstring bcd = std::wstring(p) + L"Boot\\BCD";
+                const DWORD attr = GetFileAttributesW(bcd.c_str());
+                const DWORD bcdErr = attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+                if (attr == INVALID_FILE_ATTRIBUTES &&
+                    (bcdErr == ERROR_FILE_NOT_FOUND || bcdErr == ERROR_PATH_NOT_FOUND)) {
+                    const std::wstring bootDir = std::wstring(p) + L"Boot";
+                    PolicyResult rb = PolicyGuard::Evaluate(bootDir);
+                    Check(!rb.Denied(), L"BL-009 不误伤不含 BCD 的普通卷根 Boot 目录", Describe(rb));
+                    checked = true;
+                    break;
+                }
+            }
+        }
+        if (!checked) {
+            Check(true, L"BL-009 无不含 BCD 的测试卷，跳过用例");
+        }
+    }
 
     // 包含硬禁子规则的祖先目录（C:\Windows / C:\Windows\System32）升级为 Deny
     {
@@ -223,10 +279,22 @@ int wmain() {
         Check(rs.Denied(), L"硬禁祖先目录 C:\\Windows\\System32 -> Deny", Describe(rs));
     }
 
-    // EvaluateProcess 对空路径 / System PID 4 必须 fail-closed
+    // EvaluateProcess：空路径/System/自身必须 Deny；SysWOW64 普通 32 位进程降级为 Confirm（与 System32 一致）
     {
         PolicyResult rp = PolicyGuard::EvaluateProcess(L"", 4);
         Check(rp.Denied(), L"EvaluateProcess 空路径/System -> Deny", Describe(rp));
+
+        PolicyResult rSelf = PolicyGuard::EvaluateProcess(PathResolver::SelfExePath(), 12345);
+        Check(rSelf.Denied() && PolicyGuard::RuleName(rSelf.ruleId) == L"BL-014",
+              L"EvaluateProcess 本程序自身 exe -> Deny BL-014", Describe(rSelf));
+
+        PolicyResult rWowFile = PolicyGuard::Evaluate(L"C:\\Windows\\SysWOW64\\dllhost.exe");
+        Check(rWowFile.Denied() && PolicyGuard::RuleName(rWowFile.ruleId) == L"BL-019",
+              L"文件侧 SysWOW64\\dllhost.exe 仍硬禁 -> Deny BL-019", Describe(rWowFile));
+
+        PolicyResult rWowProc = PolicyGuard::EvaluateProcess(L"C:\\Windows\\SysWOW64\\dllhost.exe", 12345);
+        Check(!rWowProc.Denied() && rWowProc.NeedsConfirm(),
+              L"进程侧 SysWOW64\\dllhost.exe 不再硬禁（Confirm）", Describe(rWowProc));
     }
 
     // StringUtil & Tf 回归
