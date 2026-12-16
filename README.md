@@ -36,7 +36,7 @@
 
 ## 下载与安装
 
-到 [Releases](https://github.com/LLLEIHH/Unlocker/releases/latest) 下载 **`Unlocker-Single.exe`**（约 850 KB），双击即用：
+到 [Releases](https://github.com/LLLEIHH/Unlocker/releases/latest) 下载 **`Unlocker-Single.exe`**（约 915 KB），双击即用：
 
 - **单文件免运行库**：静态链接 CRT，只依赖 12 个 Windows 系统 DLL，不需要安装 VC++ 运行库
 - **免安装免解压**：原地直接运行，不向临时目录释放程序文件（运行日志位于 `%LOCALAPPDATA%\Unlocker\unlocker.log`）
@@ -113,10 +113,10 @@ build.cmd single
 运行回归测试与产物校验：
 
 ```bat
-:: 黑名单裁决、规则去重、重解析点与 fail-closed（40 项）
+:: 黑名单裁决、规则去重、重解析点与 fail-closed（75 项）
 build\Release\policy_tests.exe
 
-:: 命名管道、协议 v4、受控 kill 与畸形帧（20 项）
+:: 命名管道、协议 v4、受控 kill 与畸形帧（28 项）
 build\Release\ipc_tests.exe
 
 :: 目录子树占用与解锁改名（9 项）

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Unlocker VERSION 1.0 LANGUAGES CXX)
+project(Unlocker VERSION 1.1 LANGUAGES CXX)
 
 if(NOT MSVC)
     message(FATAL_ERROR "Unlocker 只支持 MSVC（Win32 API / NTAPI）。")
