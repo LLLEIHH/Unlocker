@@ -95,6 +95,7 @@ struct UiOwner {
 
 struct UiItem {
     uint64_t              id = 0;
+    uint64_t              scanGen = 0;
     std::wstring          path;
     std::wstring          canonical;
     OccupancyState        state = OccupancyState::Free;
@@ -114,6 +115,7 @@ struct UiItem {
 
 struct ScanMsg {
     uint64_t id = 0;
+    uint64_t gen = 0;
     UiItem   item;
     bool     remove = false;
     bool     updatePolicy = false;
@@ -131,8 +133,8 @@ struct OpDone {
 };
 
 struct UiApp {
-    HINSTANCE inst = nullptr;
-    HWND      hwnd = nullptr;
+    HINSTANCE         inst = nullptr;
+    std::atomic<HWND> hwnd{nullptr};
     HWND      listFiles = nullptr;
     HWND      listProcs = nullptr;
     HWND      hdrFiles = nullptr;
@@ -170,6 +172,7 @@ struct UiApp {
     std::vector<UiOwner> displayedProcs; // 进程列表当前各行对应的结构化数据（末尾未知汇总行除外）
     std::vector<int>     procKind;       // 进程列表每行的语义（0 占用 / 1 受保护 / 2 映射 / 3 子项 / 4 未知）
     uint64_t             nextId = 1;
+    uint64_t             nextScanGen = 1;
     bool                 elevated = false;
     bool                 failClosed = false;
     bool                 busy = false;
@@ -209,7 +212,7 @@ inline int FindItemIndex(const UiApp& app, uint64_t id) {
 template <typename T>
 inline void PostOwned(UiApp& app, UINT msg, WPARAM wp, T* ptr) {
     if (!ptr) return;
-    HWND target = app.hwnd;
+    HWND target = app.hwnd.load(std::memory_order_acquire);
     if (app.shuttingDown.load(std::memory_order_acquire) || !target) {
         delete ptr;
         return;
@@ -224,7 +227,9 @@ inline void SetStatus(UiApp& app, const std::wstring& text) {
     app.statusAccent = app.busy || text.find(L"运行中") != std::wstring::npos ||
                        text.find(L"執行中") != std::wstring::npos ||
                        text.find(L"running") != std::wstring::npos;
-    if (app.hwnd && !IsRectEmpty(&app.statusRc)) InvalidateRect(app.hwnd, &app.statusRc, FALSE);
+    if (HWND target = app.hwnd.load(std::memory_order_acquire); target && !IsRectEmpty(&app.statusRc)) {
+        InvalidateRect(target, &app.statusRc, FALSE);
+    }
 }
 
 inline void PostStatus(UiApp& app, const std::wstring& text) {

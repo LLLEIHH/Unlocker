@@ -21,4 +21,7 @@ bool StartUiPipeListener(HWND hwnd);
 // 没有宿主窗口时用回调版本（回调会在监听线程里调用，调用方自行切线程）
 bool StartUiPipeListenerFn(std::function<void(std::vector<std::wstring>)> callback);
 
+// 通知监听线程退出并等待其回收，避免进程退出阶段悬空线程访问已销毁状态
+void StopUiPipeListener();
+
 }  // namespace ul

@@ -499,8 +499,10 @@ std::wstring PathResolver::SelfExePath() {
 
 std::wstring PathResolver::SelfDir() {
     std::wstring exe = SelfExePath();
-    size_t pos = exe.find_last_of(L'\\');
-    return pos == std::wstring::npos ? std::wstring() : exe.substr(0, pos);
+    const size_t pos = exe.find_last_of(L'\\');
+    if (pos == std::wstring::npos) return {};
+    if (pos == 2 && exe[1] == L':') return exe.substr(0, 3);   // 盘符根目录保留 "D:\"，避免退化成相对路径 "D:"
+    return exe.substr(0, pos);
 }
 
 }  // namespace ul

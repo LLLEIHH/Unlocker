@@ -1,13 +1,23 @@
 #include "ui/UiIpc.h"
 
+#include <sddl.h>
+
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 
 #include "common/Log.h"
 #include "common/StringUtil.h"
+#include "core/Privilege.h"
 
 namespace ul {
 namespace {
+
+std::mutex        g_listenerMutex;
+std::thread       g_listenerThread;
+HANDLE            g_stopEvent = nullptr;
+std::atomic<bool> g_stopFlag{false};
 
 std::wstring PipeName() {
     DWORD session = 0;
@@ -92,11 +102,83 @@ bool SendPathsToRunningInstance(const std::vector<std::wstring>& paths, DWORD ti
 
 namespace {
 
+HANDLE CreateUiServerPipe(const std::wstring& name) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+    SECURITY_ATTRIBUTES* psa = nullptr;
+
+    const std::wstring sid = CurrentUserSidString();
+    if (!sid.empty()) {
+        // 仅放行当前用户 SID，并附带 Medium SACL（允许普通权限右键唤醒高权限已有窗口）
+        const std::wstring sddl = L"D:(A;;GA;;;" + sid + L")S:(ML;;NW;;;ME)";
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+            sa.nLength = sizeof(sa);
+            sa.lpSecurityDescriptor = sd;
+            sa.bInheritHandle = FALSE;
+            psa = &sa;
+        }
+    }
+
+    HANDLE pipe = CreateNamedPipeW(
+        name.c_str(),
+        PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS | PIPE_WAIT,
+        1, 64 * 1024, 64 * 1024, 0, psa);
+    if (sd) LocalFree(sd);
+    return pipe;
+}
+
+bool ReadExactOverlapped(HANDLE pipe, HANDLE stopEvent, void* buf, DWORD len, DWORD timeoutMs) {
+    HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ioEvent) return false;
+
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    DWORD total = 0;
+    bool ok = true;
+    while (total < len) {
+        if (g_stopFlag.load(std::memory_order_acquire)) { ok = false; break; }
+        ResetEvent(ioEvent);
+        OVERLAPPED ov{};
+        ov.hEvent = ioEvent;
+        DWORD part = 0;
+        const BOOL r = ReadFile(pipe, static_cast<char*>(buf) + total, len - total, &part, &ov);
+        if (!r) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) { ok = false; break; }
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) {
+                CancelIoEx(pipe, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                ok = false;
+                break;
+            }
+            const DWORD rem = static_cast<DWORD>(deadline - now);
+            HANDLE waits[2] = { stopEvent, ioEvent };
+            const DWORD w = WaitForMultipleObjects(2, waits, FALSE, rem);
+            if (w != WAIT_OBJECT_0 + 1) {
+                CancelIoEx(pipe, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                ok = false;
+                break;
+            }
+            if (!GetOverlappedResult(pipe, &ov, &part, FALSE)) { ok = false; break; }
+        }
+        if (part == 0) { ok = false; break; }
+        total += part;
+    }
+
+    CloseHandle(ioEvent);
+    return ok && total == len;
+}
+
 void DeliverPaths(HWND hwnd, const std::function<void(std::vector<std::wstring>)>& callback,
                   std::vector<std::wstring> paths) {
+    if (g_stopFlag.load(std::memory_order_acquire)) return;
     if (callback) {
         callback(std::move(paths));
-    } else if (hwnd) {
+    } else if (hwnd && IsWindow(hwnd)) {
         auto* heap = new std::vector<std::wstring>(std::move(paths));
         if (!PostMessageW(hwnd, WM_APP_SHELL_PATHS, 0, reinterpret_cast<LPARAM>(heap))) {
             delete heap;
@@ -104,58 +186,109 @@ void DeliverPaths(HWND hwnd, const std::function<void(std::vector<std::wstring>)
     }
 }
 
-void ListenerLoop(HWND hwnd, const std::function<void(std::vector<std::wstring>)>& callback) {
+void ListenerLoop(HWND hwnd, const std::function<void(std::vector<std::wstring>)>& callback,
+                  HANDLE stopEvent) {
     const std::wstring name = PipeName();
-    // 复用同一服务端管道实例（Connect -> Read -> Disconnect 循环），消除每次重连间销毁管道的空窗期
-    HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_INBOUND,
-                                   PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS | PIPE_WAIT,
-                                   4, 64 * 1024, 64 * 1024, 0, nullptr);
+    HANDLE pipe = CreateUiServerPipe(name);
     if (pipe == INVALID_HANDLE_VALUE) {
         LogE(L"UI 管道创建失败：" + std::to_wstring(GetLastError()));
         return;
     }
 
-    for (;;) {
-        if (ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) {
+    HANDLE connEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!connEvent) {
+        CloseHandle(pipe);
+        return;
+    }
+
+    while (!g_stopFlag.load(std::memory_order_acquire)) {
+        ResetEvent(connEvent);
+        OVERLAPPED ov{};
+        ov.hEvent = connEvent;
+
+        BOOL connected = ConnectNamedPipe(pipe, &ov);
+        if (!connected) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_PIPE_CONNECTED) {
+                connected = TRUE;
+            } else if (err == ERROR_IO_PENDING) {
+                HANDLE waits[2] = { stopEvent, connEvent };
+                const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (w == WAIT_OBJECT_0) {
+                    CancelIoEx(pipe, &ov);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                    break;
+                }
+                if (w == WAIT_OBJECT_0 + 1) {
+                    DWORD dummy = 0;
+                    connected = GetOverlappedResult(pipe, &ov, &dummy, FALSE);
+                }
+            } else {
+                WaitForSingleObject(stopEvent, 50);
+                continue;
+            }
+        }
+
+        if (connected && !g_stopFlag.load(std::memory_order_acquire)) {
             uint32_t len = 0;
-            DWORD got = 0;
-            if (ReadFile(pipe, &len, sizeof(len), &got, nullptr) && got == sizeof(len)) {
+            if (ReadExactOverlapped(pipe, stopEvent, &len, sizeof(len), 3000)) {
                 if (len == 0) {
                     // 纯唤醒请求（无路径参数启动第二实例）
                     DeliverPaths(hwnd, callback, {});
                 } else if (len < 1024 * 1024) {
                     std::string payload(len, '\0');
-                    DWORD total = 0;
-                    while (total < len) {
-                        DWORD part = 0;
-                        if (!ReadFile(pipe, payload.data() + total, len - total, &part, nullptr) || part == 0) break;
-                        total += part;
-                    }
-                    if (total == len) {
+                    if (ReadExactOverlapped(pipe, stopEvent, payload.data(), len, 3000)) {
                         DeliverPaths(hwnd, callback, DecodePaths(payload));
                     }
                 }
             }
             DisconnectNamedPipe(pipe);
-        } else {
-            // 极端错误：短暂退避后继续监听
-            Sleep(50);
         }
     }
+
+    CloseHandle(connEvent);
+    CloseHandle(pipe);
+}
+
+bool StartListenerInternal(HWND hwnd, std::function<void(std::vector<std::wstring>)> callback) {
+    StopUiPipeListener();
+    std::lock_guard<std::mutex> lk(g_listenerMutex);
+    g_stopFlag.store(false, std::memory_order_release);
+    g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_stopEvent) return false;
+    HANDLE ev = g_stopEvent;
+    g_listenerThread = std::thread([hwnd, cb = std::move(callback), ev] {
+        ListenerLoop(hwnd, cb, ev);
+    });
+    return true;
 }
 
 }  // namespace
 
 bool StartUiPipeListener(HWND hwnd) {
     if (!hwnd) return false;
-    std::thread([hwnd] { ListenerLoop(hwnd, nullptr); }).detach();
-    return true;
+    return StartListenerInternal(hwnd, nullptr);
 }
 
 bool StartUiPipeListenerFn(std::function<void(std::vector<std::wstring>)> callback) {
     if (!callback) return false;
-    std::thread([cb = std::move(callback)] { ListenerLoop(nullptr, cb); }).detach();
-    return true;
+    return StartListenerInternal(nullptr, std::move(callback));
+}
+
+void StopUiPipeListener() {
+    std::thread toJoin;
+    HANDLE evToClose = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_listenerMutex);
+        g_stopFlag.store(true, std::memory_order_release);
+        if (g_stopEvent) SetEvent(g_stopEvent);
+        toJoin = std::move(g_listenerThread);
+        evToClose = g_stopEvent;
+        g_stopEvent = nullptr;
+    }
+    if (toJoin.joinable()) toJoin.join();
+    if (evToClose) CloseHandle(evToClose);
 }
 
 }  // namespace ul

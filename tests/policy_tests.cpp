@@ -11,6 +11,7 @@
 #include "common/Log.h"
 #include "common/StringUtil.h"
 #include "core/FileOps.h"
+#include "core/LockBreaker.h"
 #include "core/PathResolver.h"
 #include "core/PolicyGuard.h"
 #include "core/rules/BlacklistTable.h"
@@ -357,7 +358,7 @@ int wmain() {
         Check(r.verdict == Verdict::Allow, L"T24 恢复后重新放行", Describe(r));
     }
 
-    // COUNT 规则：>500 才确认，且只在批量入口生效
+    // COUNT 规则：>500 才确认，且在 PolicyGuard 与 FileOps（Unlock/Delete）真实路径均生效
     {
         std::vector<std::wstring> many(501, plain);
         PolicyResult r = PolicyGuard::EvaluateBatch(many);
@@ -366,6 +367,50 @@ int wmain() {
 
         PolicyResult single = PolicyGuard::Evaluate(plain);
         Check(single.verdict == Verdict::Allow, L"COUNT 不参与单路径裁决", Describe(single));
+
+        ApplyOptions qopts;
+        qopts.quiet = true;
+        BatchResult bu = FileOps::Unlock(many, qopts, nullptr);
+        Check(bu.needConfirm && bu.skipCount == 501 && !bu.items.empty() &&
+                  bu.items.front().needConfirm && bu.items.front().rule == L"BL-018",
+              L"FileOps::Unlock 批量 >500 触发 BL-018（quiet 跳过）");
+
+        // 递归删除 >500 项的目录：未确认时一个都不删，确认后正常删干净
+        const std::wstring bigDir = root + L"\\BigBatch501";
+        EnsureDir(bigDir);
+        for (int i = 0; i < 501; ++i) {
+            TouchFile(bigDir + L"\\f_" + std::to_wstring(i) + L".tmp");
+        }
+        BatchResult bdQuiet = FileOps::Delete({bigDir}, qopts, nullptr);
+        const bool stillExists = GetFileAttributesW((bigDir + L"\\f_0.tmp").c_str()) != INVALID_FILE_ATTRIBUTES;
+        Check(bdQuiet.needConfirm && bdQuiet.okCount == 0 && bdQuiet.skipCount >= 501 &&
+                  stillExists && !bdQuiet.items.empty() && bdQuiet.items.front().rule == L"BL-018",
+              L"FileOps::Delete 递归展开 >500 项触发 BL-018 且未确认不删文件");
+
+        ApplyOptions iopts;
+        iopts.quiet = false;
+        bool confirmCalled = false;
+        std::wstring seenRule;
+        BatchResult bdOk = FileOps::Delete({bigDir}, iopts, [&](const ConfirmRequest& req) {
+            confirmCalled = true;
+            seenRule = req.rule;
+            return true;
+        });
+        Check(confirmCalled && seenRule == L"BL-018" && bdOk.okCount >= 502 && bdOk.failCount == 0 &&
+                  GetFileAttributesW(bigDir.c_str()) == INVALID_FILE_ATTRIBUTES,
+              L"FileOps::Delete 确认 BL-018 后正常递归删除全部对象");
+    }
+
+    // CloseRemoteHandle 在 fail-closed 保护模式下必须直接拒绝
+    {
+        PolicyGuard::TestForceCrcFailure(true);
+        PolicyGuard::Init(nullptr);
+        const bool closed = LockBreaker::CloseRemoteHandle(12345, reinterpret_cast<HANDLE>(0x10));
+        const DWORD ce = GetLastError();
+        PolicyGuard::TestForceCrcFailure(false);
+        PolicyGuard::Init(nullptr);
+        Check(!closed && ce == ERROR_ACCESS_DENIED,
+              L"CloseRemoteHandle 在 fail-closed 下直接拒绝（ERROR_ACCESS_DENIED）");
     }
 
     // 三段式提示

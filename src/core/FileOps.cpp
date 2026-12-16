@@ -16,7 +16,10 @@
 namespace ul {
 namespace {
 
-constexpr size_t kMaxPlanItems = 200000;
+constexpr size_t kMaxPlanItems      = 200000;
+constexpr size_t kBatchConfirmLimit = 500;
+constexpr wchar_t kBatchConfirmRule[]   = L"BL-018";
+constexpr wchar_t kBatchConfirmReason[] = L"本次批量操作对象超过 500 个，请确认不是误拖了整个目录";
 
 struct PlanItem {
     std::wstring path;
@@ -293,24 +296,42 @@ void Tally(BatchResult& batch) {
 }
 
 BatchResult DoDelete(const std::vector<std::wstring>& paths, const ApplyOptions& opts,
-                     const ConfirmFn& confirm) {
+                     const ConfirmFn& confirm, bool skipConfirm = false) {
     BatchResult batch;
 
     std::vector<PlanItem> plan;
     size_t count = 0;
     for (const auto& p : paths) BuildPlan(p, plan, count, opts.caller);
 
-    std::vector<std::wstring> confirmPaths;
-    std::wstring confirmRule, confirmReason;
+    size_t operableCount = 0;
     for (const auto& it : plan) {
-        if (!it.confirm) continue;
-        confirmPaths.push_back(it.path);
-        if (confirmRule.empty()) confirmRule = it.rule;
-        if (confirmReason.empty()) confirmReason = it.reason;
+        if (!it.deny) ++operableCount;
+    }
+    if (!skipConfirm && operableCount > kBatchConfirmLimit) {
+        for (auto& it : plan) {
+            if (!it.deny && !it.confirm) {
+                it.confirm = true;
+                it.rule = kBatchConfirmRule;
+                it.reason = kBatchConfirmReason;
+            }
+        }
     }
 
-    const ConfirmStatus cs = AskConfirmList(confirmPaths, confirmRule, confirmReason,
-                                            confirm, opts, L"Delete");
+    std::vector<std::wstring> confirmPaths;
+    std::wstring confirmRule, confirmReason;
+    if (!skipConfirm) {
+        for (const auto& it : plan) {
+            if (!it.confirm) continue;
+            confirmPaths.push_back(it.path);
+            if (confirmRule.empty()) confirmRule = it.rule;
+            if (confirmReason.empty()) confirmReason = it.reason;
+        }
+    }
+
+    const ConfirmStatus cs = skipConfirm
+                                 ? ConfirmStatus::Approved
+                                 : AskConfirmList(confirmPaths, confirmRule, confirmReason,
+                                                  confirm, opts, L"Delete");
     if (cs == ConfirmStatus::NeedInteractive) batch.needConfirm = true;
     if (cs == ConfirmStatus::Cancelled) batch.cancelled = true;
     const bool confirmed = (cs == ConfirmStatus::NotNeeded || cs == ConfirmStatus::Approved);
@@ -355,16 +376,43 @@ BatchResult DoDelete(const std::vector<std::wstring>& paths, const ApplyOptions&
 }
 
 // ---------------------------------------------------------------- 复制
+bool EnsureCopyPolicyAllowed(const PolicyResult& pol, const std::wstring& path,
+                             const wchar_t* tag, bool isDst,
+                             const ApplyOptions& opts, const ConfirmFn& confirm,
+                             bool* confirmApproved, DWORD* outErr, std::wstring* msg) {
+    if (pol.Denied()) {
+        LogAudit(L"DENY", PolicyGuard::RuleName(pol.ruleId), path, pol.canonical, tag, opts.caller);
+        if (outErr) *outErr = ERROR_ACCESS_DENIED;
+        if (msg) {
+            *msg = (isDst ? L"目标路径受内置黑名单保护：" : L"源路径受内置黑名单保护：") + pol.reason;
+        }
+        return false;
+    }
+    if (pol.NeedsConfirm() && (!confirmApproved || !*confirmApproved)) {
+        const ConfirmStatus cs = AskConfirmList({path}, PolicyGuard::RuleName(pol.ruleId),
+                                                pol.reason, confirm, opts, tag);
+        if (cs != ConfirmStatus::Approved && cs != ConfirmStatus::NotNeeded) {
+            if (outErr) *outErr = ERROR_CANCELLED;
+            if (msg) {
+                *msg = (cs == ConfirmStatus::Cancelled)
+                           ? L"用户取消了确认"
+                           : L"需要二次确认，但当前无人可确认";
+            }
+            return false;
+        }
+        if (confirmApproved) *confirmApproved = true;
+    }
+    return true;
+}
+
 bool CopyOne(const std::wstring& src, const std::wstring& dst, const ApplyOptions& opts,
-             const ConfirmFn& confirm, DWORD* outErr, std::wstring* msg) {
+             const ConfirmFn& confirm, bool* confirmApproved, DWORD* outErr, std::wstring* msg) {
     if (outErr) *outErr = ERROR_SUCCESS;
 
     // 源与目标都必须过策略检查（防止复制覆盖受保护系统文件）
     PolicyResult dstPol = PolicyGuard::EvaluateDestination(dst);
-    if (dstPol.Denied()) {
-        LogAudit(L"DENY", PolicyGuard::RuleName(dstPol.ruleId), dst, dstPol.canonical, L"CopyDst", opts.caller);
-        if (outErr) *outErr = ERROR_ACCESS_DENIED;
-        if (msg) *msg = L"目标路径受内置黑名单保护：" + dstPol.reason;
+    if (!EnsureCopyPolicyAllowed(dstPol, dst, L"CopyDst", true, opts, confirm,
+                                 confirmApproved, outErr, msg)) {
         return false;
     }
 
@@ -430,7 +478,7 @@ bool CopyOne(const std::wstring& src, const std::wstring& dst, const ApplyOption
 }
 
 bool CopyTree(const std::wstring& src, const std::wstring& dst, const ApplyOptions& opts,
-              const ConfirmFn& confirm, DWORD* outErr, std::wstring* msg) {
+              const ConfirmFn& confirm, bool* confirmApproved, DWORD* outErr, std::wstring* msg) {
     if (outErr) *outErr = ERROR_SUCCESS;
 
     if (IsSameOrDescendant(dst, src)) {
@@ -440,10 +488,8 @@ bool CopyTree(const std::wstring& src, const std::wstring& dst, const ApplyOptio
     }
 
     PolicyResult srcPol = PolicyGuard::Evaluate(src);
-    if (srcPol.Denied()) {
-        LogAudit(L"DENY", PolicyGuard::RuleName(srcPol.ruleId), src, srcPol.canonical, L"CopyTree", opts.caller);
-        if (outErr) *outErr = ERROR_ACCESS_DENIED;
-        if (msg) *msg = L"源路径受内置黑名单保护：" + srcPol.reason;
+    if (!EnsureCopyPolicyAllowed(srcPol, src, L"CopyTree", false, opts, confirm,
+                                 confirmApproved, outErr, msg)) {
         return false;
     }
 
@@ -463,7 +509,13 @@ bool CopyTree(const std::wstring& src, const std::wstring& dst, const ApplyOptio
         if (msg) *msg = L"不支持复制目录符号链接或联接点";
         return false;
     }
-    if (!isDir) return CopyOne(src, dst, opts, confirm, outErr, msg);
+    if (!isDir) return CopyOne(src, dst, opts, confirm, confirmApproved, outErr, msg);
+
+    PolicyResult dstPol = PolicyGuard::EvaluateDestination(dst);
+    if (!EnsureCopyPolicyAllowed(dstPol, dst, L"CopyDst", true, opts, confirm,
+                                 confirmApproved, outErr, msg)) {
+        return false;
+    }
 
     if (!CreateDirectoryW(dst.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
         const DWORD e = GetLastError();
@@ -476,7 +528,8 @@ bool CopyTree(const std::wstring& src, const std::wstring& dst, const ApplyOptio
     if (find == INVALID_HANDLE_VALUE) return true;
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-        if (!CopyTree(JoinPath(src, fd.cFileName), JoinPath(dst, fd.cFileName), opts, confirm, outErr, msg)) {
+        if (!CopyTree(JoinPath(src, fd.cFileName), JoinPath(dst, fd.cFileName),
+                      opts, confirm, confirmApproved, outErr, msg)) {
             FindClose(find);
             return false;
         }
@@ -490,8 +543,35 @@ struct EvaluatedEntry {
     std::wstring dst;
     PolicyResult pol;
     PolicyResult dstPol;
-    bool         hasDst = false;
+    bool         hasDst       = false;
+    bool         batchConfirm = false;
 };
+
+void ApplyBatchCountConfirm(std::vector<EvaluatedEntry>& entries,
+                            std::vector<std::wstring>& confirmPaths,
+                            std::wstring& confirmRule,
+                            std::wstring& confirmReason) {
+    size_t operableCount = 0;
+    for (const auto& e : entries) {
+        const bool denied = e.pol.Denied() || (e.hasDst && e.dstPol.Denied());
+        if (!denied) ++operableCount;
+    }
+    if (operableCount <= kBatchConfirmLimit) return;
+
+    for (auto& e : entries) {
+        const bool denied = e.pol.Denied() || (e.hasDst && e.dstPol.Denied());
+        if (denied) continue;
+        const bool alreadyConfirm = e.pol.NeedsConfirm() || (e.hasDst && e.dstPol.NeedsConfirm());
+        if (!alreadyConfirm) {
+            e.batchConfirm = true;
+            confirmPaths.push_back(e.path);
+        }
+    }
+    if (confirmRule.empty()) {
+        confirmRule = kBatchConfirmRule;
+        confirmReason = kBatchConfirmReason;
+    }
+}
 
 }  // namespace
 
@@ -515,6 +595,8 @@ BatchResult FileOps::Unlock(const std::vector<std::wstring>& paths, const ApplyO
         entries.push_back(std::move(e));
     }
 
+    ApplyBatchCountConfirm(entries, confirmPaths, confirmRule, confirmReason);
+
     const ConfirmStatus cs = AskConfirmList(confirmPaths, confirmRule, confirmReason,
                                             confirm, opts, L"Unlock");
     if (cs == ConfirmStatus::NeedInteractive) batch.needConfirm = true;
@@ -535,11 +617,11 @@ BatchResult FileOps::Unlock(const std::vector<std::wstring>& paths, const ApplyO
             batch.items.push_back(std::move(r));
             continue;
         }
-        if (e.pol.NeedsConfirm() && !confirmed) {
+        if ((e.pol.NeedsConfirm() || e.batchConfirm) && !confirmed) {
             r.skipped = true;
             r.needConfirm = true;
             r.code = kExitNeedConfirm;
-            r.rule = PolicyGuard::RuleName(e.pol.ruleId);
+            r.rule = e.pol.NeedsConfirm() ? PolicyGuard::RuleName(e.pol.ruleId) : kBatchConfirmRule;
             r.message = (cs == ConfirmStatus::Cancelled) ? L"用户取消了确认"
                                                          : L"需要二次确认，但当前无人可确认";
             batch.items.push_back(std::move(r));
@@ -749,6 +831,8 @@ BatchResult FileOps::Move(const std::vector<std::wstring>& paths, const std::wst
         entries.push_back(std::move(e));
     }
 
+    ApplyBatchCountConfirm(entries, confirmPaths, confirmRule, confirmReason);
+
     const ConfirmStatus cs = AskConfirmList(confirmPaths, confirmRule, confirmReason,
                                             confirm, opts, L"Move");
     if (cs == ConfirmStatus::NeedInteractive) batch.needConfirm = true;
@@ -770,12 +854,14 @@ BatchResult FileOps::Move(const std::vector<std::wstring>& paths, const std::wst
             batch.items.push_back(std::move(r));
             continue;
         }
-        if ((e.pol.NeedsConfirm() || e.dstPol.NeedsConfirm()) && !confirmed) {
-            const PolicyResult& hit = e.pol.NeedsConfirm() ? e.pol : e.dstPol;
+        if ((e.pol.NeedsConfirm() || e.dstPol.NeedsConfirm() || e.batchConfirm) && !confirmed) {
             r.skipped = true;
             r.needConfirm = true;
             r.code = kExitNeedConfirm;
-            r.rule = PolicyGuard::RuleName(hit.ruleId);
+            r.rule = e.pol.NeedsConfirm()
+                         ? PolicyGuard::RuleName(e.pol.ruleId)
+                         : (e.dstPol.NeedsConfirm() ? PolicyGuard::RuleName(e.dstPol.ruleId)
+                                                    : kBatchConfirmRule);
             r.message = (cs == ConfirmStatus::Cancelled) ? L"用户取消了确认"
                                                          : L"需要二次确认，但当前无人可确认";
             batch.items.push_back(std::move(r));
@@ -796,27 +882,45 @@ BatchResult FileOps::Move(const std::vector<std::wstring>& paths, const std::wst
 
         bool moved = MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_COPY_ALLOWED) != FALSE;
         DWORD lastErr = moved ? 0 : GetLastError();
+        bool crossVolumeDir = false;
+        std::wstring crossVolumeMsg;
 
         // 跨卷移动目录：Windows 的 MoveFileExW(MOVEFILE_COPY_ALLOWED) 不支持目录跨卷，
-        // 必须直接回退为 CopyTree + Delete，而不是误走关句柄/杀进程
+        // 必须直接回退为 CopyTree + Delete（跳过重复确认），且绝不落入同卷 MoveFileExW 重试。
         if (!moved && srcIsDir && lastErr == ERROR_NOT_SAME_DEVICE) {
+            crossVolumeDir = true;
             DWORD copyErr = 0;
             std::wstring copyMsg;
-            if (CopyTree(src, dst, opts, confirm, &copyErr, &copyMsg)) {
-                BatchResult delRes = DoDelete({src}, opts, confirm);
+            bool subConfirmed = (cs == ConfirmStatus::Approved);
+            if (CopyTree(src, dst, opts, confirm, &subConfirmed, &copyErr, &copyMsg)) {
+                BatchResult delRes = DoDelete({src}, opts, confirm, true);
                 if (delRes.failCount == 0 && delRes.skipCount == 0) {
                     moved = true;
                     r.level = 2;
                     r.rebootRequired = delRes.anyReboot;
                 } else {
-                    lastErr = delRes.items.empty() ? ERROR_ACCESS_DENIED : delRes.items.front().code;
+                    DWORD delErr = ERROR_ACCESS_DENIED;
+                    for (const auto& di : delRes.items) {
+                        if (!di.ok || di.skipped) {
+                            if (di.code != 0) delErr = di.code;
+                            if (!di.message.empty() && crossVolumeMsg.empty()) crossVolumeMsg = di.message;
+                            if (di.code != 0) break;
+                        }
+                    }
+                    lastErr = delErr;
+                    if (crossVolumeMsg.empty()) {
+                        crossVolumeMsg = L"已复制到目标卷，但清理源目录失败：" + ErrorWithCode(lastErr);
+                    } else {
+                        crossVolumeMsg = L"已复制到目标卷，但清理源目录失败：" + crossVolumeMsg;
+                    }
                 }
             } else {
                 lastErr = copyErr ? copyErr : ERROR_NOT_SAME_DEVICE;
+                crossVolumeMsg = copyMsg;
             }
         }
 
-        if (!moved && IsLockError(lastErr)) {
+        if (!moved && !crossVolumeDir && IsLockError(lastErr)) {
             std::vector<DWORD> pids;
             r.closedHandles = LockBreaker::CloseHandlesForPath(src, 3, &pids, nullptr, srcIsDir);
             if (!pids.empty()) {
@@ -826,7 +930,7 @@ BatchResult FileOps::Move(const std::vector<std::wstring>& paths, const std::wst
             if (moved) r.level = 2;
             else lastErr = GetLastError();
         }
-        if (!moved && opts.force && IsLockError(lastErr)) {
+        if (!moved && !crossVolumeDir && opts.force && IsLockError(lastErr)) {
             std::set<DWORD> pids = CollectOwnerPids(src, srcIsDir);
             if (KillPidsWithConfirm(pids, opts, confirm, L"Move", &r.owners)) {
                 Sleep(100);
@@ -835,7 +939,7 @@ BatchResult FileOps::Move(const std::vector<std::wstring>& paths, const std::wst
                 else lastErr = GetLastError();
             }
         }
-        if (!moved && opts.allowReboot) {
+        if (!moved && !crossVolumeDir && opts.allowReboot) {
             if (RebootScheduler::ScheduleMove(src, dst, nullptr)) {
                 r.ok = true;
                 r.rebootRequired = true;
@@ -852,7 +956,7 @@ BatchResult FileOps::Move(const std::vector<std::wstring>& paths, const std::wst
             r.message = L"已移动到 " + dst;
         } else {
             r.code = lastErr;
-            r.message = L"移动失败：" + ErrorWithCode(lastErr);
+            r.message = !crossVolumeMsg.empty() ? crossVolumeMsg : (L"移动失败：" + ErrorWithCode(lastErr));
             if (srcIsDir && r.owners.empty()) {
                 std::vector<DWORD> pids;
                 for (const auto& o : HandleScanner::FindOwners(src, nullptr, nullptr, true)) {
@@ -897,6 +1001,8 @@ BatchResult FileOps::Copy(const std::vector<std::wstring>& paths, const std::wst
         entries.push_back(std::move(e));
     }
 
+    ApplyBatchCountConfirm(entries, confirmPaths, confirmRule, confirmReason);
+
     const ConfirmStatus cs = AskConfirmList(confirmPaths, confirmRule, confirmReason,
                                             confirm, opts, L"Copy");
     if (cs == ConfirmStatus::NeedInteractive) batch.needConfirm = true;
@@ -918,12 +1024,14 @@ BatchResult FileOps::Copy(const std::vector<std::wstring>& paths, const std::wst
             batch.items.push_back(std::move(r));
             continue;
         }
-        if ((e.pol.NeedsConfirm() || e.dstPol.NeedsConfirm()) && !confirmed) {
-            const PolicyResult& hit = e.pol.NeedsConfirm() ? e.pol : e.dstPol;
+        if ((e.pol.NeedsConfirm() || e.dstPol.NeedsConfirm() || e.batchConfirm) && !confirmed) {
             r.skipped = true;
             r.needConfirm = true;
             r.code = kExitNeedConfirm;
-            r.rule = PolicyGuard::RuleName(hit.ruleId);
+            r.rule = e.pol.NeedsConfirm()
+                         ? PolicyGuard::RuleName(e.pol.ruleId)
+                         : (e.dstPol.NeedsConfirm() ? PolicyGuard::RuleName(e.dstPol.ruleId)
+                                                    : kBatchConfirmRule);
             r.message = (cs == ConfirmStatus::Cancelled) ? L"用户取消了确认"
                                                          : L"需要二次确认，但当前无人可确认";
             batch.items.push_back(std::move(r));
@@ -933,7 +1041,8 @@ BatchResult FileOps::Copy(const std::vector<std::wstring>& paths, const std::wst
         const std::wstring src = PathResolver::Normalize(e.path);
         DWORD copyErr = 0;
         std::wstring msg;
-        if (CopyTree(src, e.dst, opts, confirm, &copyErr, &msg)) {
+        bool subConfirmed = (cs == ConfirmStatus::Approved);
+        if (CopyTree(src, e.dst, opts, confirm, &subConfirmed, &copyErr, &msg)) {
             r.ok = true;
             r.level = 0;
             r.message = L"已复制到 " + e.dst;

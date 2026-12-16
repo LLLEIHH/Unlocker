@@ -81,26 +81,27 @@ bool LockBreaker::PosixDelete(const std::wstring& path, DWORD* err) {
 
 bool LockBreaker::CloseRemoteHandle(DWORD pid, HANDLE hRemote) {
     if (pid == 0 || pid == 4 || pid == GetCurrentProcessId()) return false;
+    if (PolicyGuard::FailClosed()) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    // 必须同时具备 PROCESS_QUERY_LIMITED_INFORMATION 才能核验关键进程标记与映像路径，
+    // 绝不降级到仅 PROCESS_DUP_HANDLE（否则会绕过全部黑名单与蓝屏防护）。
     HANDLE hProc = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProc) {
-        hProc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
-        if (!hProc) return false;
-    } else {
-        // 防护关键系统进程：强关 csrss / lsass / services / BreakOnTermination 进程句柄可能导致蓝屏
-        if (IsCriticalProcessHandle(hProc)) {
-            CloseHandle(hProc);
-            SetLastError(ERROR_ACCESS_DENIED);
-            return false;
-        }
-        const std::wstring img = QueryImagePath(hProc);
-        if (!img.empty()) {
-            if (IsHardDenyProcessName(BaseName(img)) ||
-                PolicyGuard::EvaluateProcess(img, pid).Denied()) {
-                CloseHandle(hProc);
-                SetLastError(ERROR_ACCESS_DENIED);
-                return false;
-            }
-        }
+    if (!hProc) return false;
+
+    // 防护关键系统进程：强关 csrss / lsass / services / BreakOnTermination 进程句柄可能导致蓝屏
+    if (IsCriticalProcessHandle(hProc)) {
+        CloseHandle(hProc);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    const std::wstring img = QueryImagePath(hProc);
+    if (img.empty() || IsHardDenyProcessName(BaseName(img)) ||
+        PolicyGuard::EvaluateProcess(img, pid).Denied()) {
+        CloseHandle(hProc);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return false;
     }
 
     HANDLE dup = nullptr;

@@ -469,7 +469,7 @@ void CreateControls(HWND hwnd) {
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE:
-            g.hwnd = hwnd;
+            g.hwnd.store(hwnd, std::memory_order_release);
             g.elevated = IsUiElevated();
             if (g.elevated) PatchDropForElevatedUi(hwnd);
             theme::Init(hwnd);
@@ -650,13 +650,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!m) return 0;
             const int idx = FindItemIndex(g, m->id);
             if (idx < 0) return 0;
+            UiItem& target = g.items[static_cast<size_t>(idx)];
+            // 丢弃已过期的旧扫描结果，避免普通权限浅扫晚到覆盖管理员深扫
+            if (m->gen != 0 && m->gen < target.scanGen) return 0;
             if (m->remove) {
                 g.items.erase(g.items.begin() + idx);
                 RefreshFileList();
             } else {
-                UiItem& target = g.items[static_cast<size_t>(idx)];
                 UiItem merged = m->item;
                 merged.path = target.path;
+                merged.scanGen = target.scanGen;
                 if (m->updatePolicy) {
                     if (merged.canonical.empty()) merged.canonical = target.canonical;
                 } else {
@@ -750,18 +753,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
                 case ID_DEEP_SCAN: {
+                    const uint64_t gen = g.nextScanGen++;
                     std::vector<std::pair<uint64_t, std::wstring>> targets;
-                    for (const auto& it : g.items) {
+                    for (auto& it : g.items) {
                         if (it.verdict == Verdict::Deny) continue;
+                        it.scanGen = gen;
+                        it.scanning = true;
                         targets.emplace_back(it.id, it.path);
                     }
                     if (targets.empty()) {
                         MessageBoxW(hwnd, T(Str::DlgNothingToScan), L"Unlocker", MB_ICONINFORMATION | MB_OK);
                         return 0;
                     }
+                    RefreshFileList();
                     g.busy = true;
                     UpdateButtons();
-                    StartDeepScan(g, targets);
+                    StartDeepScan(g, targets, gen);
                     return 0;
                 }
                 case ID_FORCE:
@@ -790,11 +797,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         return 0;
                     }
                     const std::wstring targetPath = target->path;
-                    const std::wstring newFull = PickNewName(hwnd, targetPath);
-                    if (newFull.empty()) return 0;
-                    const size_t slash = newFull.find_last_of(L'\\');
-                    const std::wstring name = slash == std::wstring::npos ? newFull : newFull.substr(slash + 1);
-                    StartOpForPaths(g, view, IpcOp::Rename, name, { targetPath });
+                    const std::wstring newName = PickNewName(hwnd, targetPath);
+                    if (newName.empty()) return 0;
+                    StartOpForPaths(g, view, IpcOp::Rename, newName, { targetPath });
                     return 0;
                 }
                 case ID_MOVE: {
@@ -844,7 +849,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_DESTROY:
-            g.hwnd = nullptr;
+            g.hwnd.store(nullptr, std::memory_order_release);
             PostQuitMessage(0);
             return 0;
 

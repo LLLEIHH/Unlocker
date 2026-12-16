@@ -204,17 +204,21 @@ private:
                 return;
             }
 
-            ULONG ret = 0;
-            NTSTATUS st = queryObject(ctx->cur, kObjectNameInformation, buf.data(),
-                                      static_cast<ULONG>(buf.size()), &ret);
-            if (ctx->abandoned.load(std::memory_order_acquire)) return;
-            if (NT_SUCCESS(st)) {
-                auto* us = reinterpret_cast<PUNICODE_STRING>(buf.data());
-                if (us->Buffer && us->Length) {
-                    ctx->name.assign(us->Buffer, us->Length / sizeof(wchar_t));
-                    ctx->ok = true;
+            // GetFileType 对部分同步命名管道句柄同样可能阻塞，必须放进带超时的工作线程内一并防护
+            if (GetFileType(ctx->cur) == FILE_TYPE_DISK) {
+                ULONG ret = 0;
+                NTSTATUS st = queryObject(ctx->cur, kObjectNameInformation, buf.data(),
+                                          static_cast<ULONG>(buf.size()), &ret);
+                if (ctx->abandoned.load(std::memory_order_acquire)) return;
+                if (NT_SUCCESS(st)) {
+                    auto* us = reinterpret_cast<PUNICODE_STRING>(buf.data());
+                    if (us->Buffer && us->Length) {
+                        ctx->name.assign(us->Buffer, us->Length / sizeof(wchar_t));
+                        ctx->ok = true;
+                    }
                 }
             }
+            if (ctx->abandoned.load(std::memory_order_acquire)) return;
             SetEvent(ctx->done);
         }
     }
@@ -504,12 +508,6 @@ void FindOwnersMulti(const std::vector<std::pair<std::wstring, bool>>& targets,
                     continue;
                 }
 
-                // 关键优化与防挂起：跳过命名管道/控制台/设备句柄，仅对磁盘文件/目录查对象名
-                if (GetFileType(dup) != FILE_TYPE_DISK) {
-                    CloseHandle(dup);
-                    continue;
-                }
-
                 std::wstring name;
                 if (nq.Query(dup, &name) && !name.empty()) {
                     const std::wstring upperName = ToUpper(name);
@@ -636,15 +634,17 @@ void FinalizeReport(FileReport& rep, OccupancyState probeState, const ScanOption
         std::sort(candidates.begin(), candidates.end());
         candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
 
+        const bool isPe = HasPeHeader(rep.canonical);
         const bool shouldScanAll =
-            candidates.empty() &&
-            (probeState == OccupancyState::Locked ||
-             (probeState == OccupancyState::Opened && HasPeHeader(rep.canonical)));
+            (candidates.empty() && probeState == OccupancyState::Locked) ||
+            (isPe && (probeState == OccupancyState::Locked || probeState == OccupancyState::Opened));
         if (shouldScanAll) {
             const std::set<DWORD> skip = BuildSkipPidSet();
             for (DWORD pid : AllPids()) {
                 if (!skip.count(pid)) candidates.push_back(pid);
             }
+            std::sort(candidates.begin(), candidates.end());
+            candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
         }
 
         if (!candidates.empty()) {

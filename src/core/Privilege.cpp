@@ -10,12 +10,15 @@ namespace ul {
 namespace {
 
 // AdjustTokenPrivileges 的返回值不能当作「已启用」的证据
-bool SetPrivilegeEnabled(HANDLE tok, const TOKEN_PRIVILEGES& tp) {
+bool SetPrivilegeEnabled(HANDLE tok, const TOKEN_PRIVILEGES& tp, DWORD* outErr) {
     SetLastError(ERROR_SUCCESS);
     if (!AdjustTokenPrivileges(tok, FALSE, const_cast<TOKEN_PRIVILEGES*>(&tp), 0, nullptr, nullptr)) {
+        if (outErr) *outErr = GetLastError();
         return false;
     }
-    return GetLastError() == ERROR_SUCCESS;
+    const DWORD err = GetLastError();
+    if (outErr) *outErr = err;
+    return err == ERROR_SUCCESS;
 }
 
 }  // namespace
@@ -31,21 +34,22 @@ bool EnablePrivilege(const wchar_t* name, bool* assigned) {
 
     LUID luid{};
     bool ok = false;
+    DWORD lastErr = ERROR_SUCCESS;
     if (LookupPrivilegeValueW(nullptr, name, &luid)) {
         TOKEN_PRIVILEGES tp{};
         tp.PrivilegeCount = 1;
         tp.Privileges[0].Luid = luid;
         tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
 
-        if (SetPrivilegeEnabled(tok, tp)) {
-            ok = (GetLastError() != ERROR_NOT_ALL_ASSIGNED);
-            if (assigned) *assigned = ok;
-        }
+        ok = SetPrivilegeEnabled(tok, tp, &lastErr);
+        if (assigned) *assigned = ok;
+    } else {
+        lastErr = GetLastError();
     }
     CloseHandle(tok);
 
     if (!ok) {
-        LogW(std::wstring(L"特权未启用: ") + name + L"（" + std::to_wstring(GetLastError()) + L"）");
+        LogW(std::wstring(L"特权未启用: ") + name + L"（" + std::to_wstring(lastErr) + L"）");
     }
     return ok;
 }

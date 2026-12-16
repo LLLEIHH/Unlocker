@@ -3,6 +3,7 @@
 // UAC 弹窗会一直阻塞到用户点确认，所以 EnsureStarted 必须在工作线程调用。
 #include <windows.h>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -30,7 +31,7 @@ public:
     void Stop();
     // 强行取消正在阻塞的管道读写（可从另一线程在退出窗口时调用，避免死锁）
     void CancelActiveIo();
-    bool Connected() const { return pipe_ != nullptr && hello_; }
+    bool Connected() const;
     bool WorkerAlive();
     DWORD WorkerPid() const;
     std::wstring PipeName() const { return pipeName_; }
@@ -41,12 +42,14 @@ public:
 private:
     bool Connect(std::wstring* err);
     void Cleanup();
+    HANDLE PipeHandle() const;
 
-    HANDLE       pipe_    = nullptr;
-    HANDLE       proc_    = nullptr;
-    std::wstring pipeName_;
-    uint64_t     nextId_  = 1;
-    bool         hello_   = false;
+    mutable std::mutex pipeMutex_;
+    HANDLE             pipe_   = nullptr;
+    HANDLE             proc_   = nullptr;
+    std::wstring       pipeName_;
+    uint64_t           nextId_ = 1;
+    bool               hello_  = false;
 };
 
 }  // namespace ul

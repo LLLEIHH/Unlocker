@@ -49,16 +49,29 @@ std::wstring PipeClient::MakePipeName() {
     return L"\\\\.\\pipe\\Unlocker.W." + RandomHex(32);
 }
 
+HANDLE PipeClient::PipeHandle() const {
+    std::lock_guard<std::mutex> lk(pipeMutex_);
+    return pipe_;
+}
+
+bool PipeClient::Connected() const {
+    std::lock_guard<std::mutex> lk(pipeMutex_);
+    return pipe_ != nullptr && hello_;
+}
+
 void PipeClient::Cleanup() {
-    if (pipe_) {
-        CloseHandle(pipe_);
-        pipe_ = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(pipeMutex_);
+        if (pipe_) {
+            CloseHandle(pipe_);
+            pipe_ = nullptr;
+        }
+        hello_ = false;
     }
     if (proc_) {
         CloseHandle(proc_);
         proc_ = nullptr;
     }
-    hello_ = false;
     pipeName_.clear();
 }
 
@@ -72,18 +85,26 @@ DWORD PipeClient::WorkerPid() const {
 }
 
 void PipeClient::Stop() {
-    if (pipe_ && hello_) {
+    HANDLE h = nullptr;
+    bool ready = false;
+    {
+        std::lock_guard<std::mutex> lk(pipeMutex_);
+        h = pipe_;
+        ready = (pipe_ != nullptr && hello_);
+    }
+    if (ready && h) {
         IpcRequest req;
         req.id = nextId_++;
         req.op = IpcOp::Shutdown;
-        WriteFrame(pipe_, EncodeRequest(req), 3000);
+        WriteFrame(h, EncodeRequest(req), 3000);
     }
     Cleanup();
 }
 
 void PipeClient::CancelActiveIo() {
-    HANDLE h = pipe_;
-    if (h) CancelIoEx(h, nullptr);
+    // 持 pipeMutex_ 执行非阻塞 CancelIoEx，杜绝与 Cleanup() 关闭/复用句柄的竞态
+    std::lock_guard<std::mutex> lk(pipeMutex_);
+    if (pipe_) CancelIoEx(pipe_, nullptr);
 }
 
 bool PipeClient::Connect(std::wstring* err) {
@@ -98,7 +119,10 @@ bool PipeClient::Connect(std::wstring* err) {
                 // 协议已自带 4 字节长度前缀帧，统一使用字节流模式（无 ERROR_MORE_DATA 风险）
                 DWORD mode = PIPE_READMODE_BYTE;
                 SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
-                pipe_ = h;
+                {
+                    std::lock_guard<std::mutex> lk(pipeMutex_);
+                    pipe_ = h;
+                }
                 return true;
             }
             lastErr = GetLastError();
@@ -117,10 +141,10 @@ bool PipeClient::Connect(std::wstring* err) {
 
 bool PipeClient::EnsureStarted(std::wstring* err) {
     // 空闲 5 分钟后 worker 会自行退出：必须校验 WorkerAlive()，否则下次请求必撞 BROKEN_PIPE
-    if (pipe_ && hello_ && WorkerAlive()) return true;
+    if (Connected() && WorkerAlive()) return true;
 
     // 旧 worker 残留（例如升级后 exe 变过）：先关掉再重拉，不要直接报错给用户
-    if (pipe_ || proc_) {
+    if (PipeHandle() || proc_) {
         Stop();
         Sleep(100);
     }
@@ -176,13 +200,14 @@ bool PipeClient::EnsureStarted(std::wstring* err) {
     hv.Set("op", json::Value::MakeString("hello"));
     hv.Set("ver", json::Value::MakeNumber(kProtocolVersion));
 
-    if (!WriteFrame(pipe_, json::Dump(hv), 15000)) {
+    HANDLE hPipe = PipeHandle();
+    if (!hPipe || !WriteFrame(hPipe, json::Dump(hv), 15000)) {
         if (err) *err = L"握手发送失败";
         Cleanup();
         return false;
     }
     std::string frame;
-    if (!ReadFrame(pipe_, &frame, 15000)) {
+    if (!ReadFrame(hPipe, &frame, 15000)) {
         if (err) *err = L"握手无响应（执行组件可能版本不匹配）";
         Cleanup();
         return false;
@@ -201,7 +226,10 @@ bool PipeClient::EnsureStarted(std::wstring* err) {
         Cleanup();
         return false;
     }
-    hello_ = true;
+    {
+        std::lock_guard<std::mutex> lk(pipeMutex_);
+        hello_ = true;
+    }
 
     // 空闲退出 5 分钟由 worker 自己管，这里只负责监控异常退出
     return true;
@@ -215,13 +243,15 @@ bool PipeClient::Request(const IpcRequest& reqIn, const ResponseFn& fn, std::wst
     if (req.id == 0) req.id = nextId_++;
 
     const std::string encoded = EncodeRequest(req);
-    if (!WriteFrame(pipe_, encoded, 15000)) {
-        const DWORD we = GetLastError();
+    HANDLE hPipe = PipeHandle();
+    if (!hPipe || !WriteFrame(hPipe, encoded, 15000)) {
+        const DWORD we = hPipe ? GetLastError() : ERROR_PIPE_NOT_CONNECTED;
         // worker 可能恰好在发帧瞬间空闲退出：清理后透明重拉并重试一次
         if (we == ERROR_BROKEN_PIPE || we == ERROR_NO_DATA || we == ERROR_PIPE_NOT_CONNECTED) {
             Cleanup();
             if (!EnsureStarted(err)) return false;
-            if (!WriteFrame(pipe_, encoded, 15000)) {
+            hPipe = PipeHandle();
+            if (!hPipe || !WriteFrame(hPipe, encoded, 15000)) {
                 if (err) *err = L"发送请求失败：" + ErrorWithCode(GetLastError());
                 Cleanup();
                 return false;
@@ -235,7 +265,7 @@ bool PipeClient::Request(const IpcRequest& reqIn, const ResponseFn& fn, std::wst
 
     for (;;) {
         std::string frame;
-        if (!ReadFrame(pipe_, &frame, timeoutMs)) {
+        if (!ReadFrame(hPipe, &frame, timeoutMs)) {
             if (err) {
                 *err = (GetLastError() == ERROR_TIMEOUT) ? L"执行组件响应超时"
                                                          : L"读取响应失败：" + ErrorWithCode(GetLastError());

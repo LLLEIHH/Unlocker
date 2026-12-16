@@ -20,6 +20,7 @@
 #include "core/PathResolver.h"
 #include "core/PolicyGuard.h"
 #include "ipc/Json.h"
+#include "ui/UiIpc.h"
 
 namespace ul::ui {
 namespace {
@@ -46,9 +47,9 @@ std::wstring ResolveShortcut(const std::wstring& lnkPath, bool* ok) {
     return target;
 }
 
-void PostScanItem(UiApp& app, uint64_t id, const UiItem& item, bool remove,
+void PostScanItem(UiApp& app, uint64_t id, uint64_t gen, const UiItem& item, bool remove,
                   bool updatePolicy = false) {
-    PostOwned(app, WM_APP_SCAN_ITEM, 0, new ScanMsg{ id, item, remove, updatePolicy });
+    PostOwned(app, WM_APP_SCAN_ITEM, 0, new ScanMsg{ id, gen, item, remove, updatePolicy });
 }
 
 UiItem MakeUiItem(UiApp& app, const std::wstring& path, const PolicyResult& pol) {
@@ -76,9 +77,17 @@ UiItem ReportToUiItem(uint64_t id, const FileReport& rep) {
     it.handles = rep.totalFileHandles;
     it.skipped = rep.skippedPids;
     for (const auto& ow : rep.owners) {
-        bool dup = false;
-        for (const auto& uo : it.owners) if (uo.pid == ow.proc.pid) { dup = true; break; }
-        if (dup) continue;
+        const std::wstring via = RelativeToCanonical(ow.viaPath, rep.canonical);
+        UiOwner* existing = nullptr;
+        for (auto& uo : it.owners) {
+            if (uo.pid == ow.proc.pid) { existing = &uo; break; }
+        }
+        if (existing) {
+            // 与 Protocol.cpp 保持一致：同进程多句柄聚合时优先保留子项路径与映像映射标记
+            if (existing->via.empty() && !via.empty()) existing->via = via;
+            if (ow.isImageMapping) existing->image = true;
+            continue;
+        }
         UiOwner uo;
         uo.pid = ow.proc.pid;
         uo.name = ow.proc.name;
@@ -87,7 +96,7 @@ UiItem ReportToUiItem(uint64_t id, const FileReport& rep) {
         uo.handles = ow.proc.handleCount;
         uo.prot = ow.proc.protectedProc;
         uo.image = ow.isImageMapping;
-        uo.via = RelativeToCanonical(ow.viaPath, rep.canonical);
+        uo.via = via;
         it.owners.push_back(std::move(uo));
     }
     return it;
@@ -107,12 +116,13 @@ void ReapScanThreads(UiApp& app) {
     }
 }
 
-void StartLocalScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstring>>& targets) {
+void StartLocalScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstring>>& targets,
+                    uint64_t gen) {
     if (targets.empty()) return;
     ReapScanThreads(app);
     const bool elevated = app.elevated;
     auto doneFlag = std::make_shared<std::atomic<bool>>(false);
-    auto t = std::thread([&app, targets, elevated, doneFlag] {
+    auto t = std::thread([&app, targets, gen, elevated, doneFlag] {
         std::vector<std::wstring> rawPaths;
         rawPaths.reserve(targets.size());
         for (const auto& kv : targets) rawPaths.push_back(kv.second);
@@ -122,7 +132,7 @@ void StartLocalScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstri
         for (size_t i = 0; i < targets.size() && i < reports.size(); ++i) {
             if (app.shuttingDown.load(std::memory_order_acquire)) break;
             UiItem it = ReportToUiItem(targets[i].first, reports[i]);
-            PostScanItem(app, targets[i].first, it, reports[i].state == OccupancyState::NotFound);
+            PostScanItem(app, targets[i].first, gen, it, reports[i].state == OccupancyState::NotFound);
         }
         PostStatus(app, T(Str::StatusScanDone));
         doneFlag->store(true, std::memory_order_release);
@@ -130,14 +140,15 @@ void StartLocalScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstri
     app.scanThreads.push_back({ std::move(t), std::move(doneFlag) });
 }
 
-void StartDeepScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstring>>& targets) {
+void StartDeepScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstring>>& targets,
+                   uint64_t gen) {
     if (targets.empty()) return;
     ReapScanThreads(app);
     const bool alreadyElevated = app.elevated;
     PostStatus(app, alreadyElevated ? T(Str::StatusScanning) : T(Str::StatusDeepRequest));
 
     auto doneFlag = std::make_shared<std::atomic<bool>>(false);
-    auto t = std::thread([&app, targets, alreadyElevated, doneFlag] {
+    auto t = std::thread([&app, targets, gen, alreadyElevated, doneFlag] {
         if (alreadyElevated) {
             std::vector<std::wstring> rawPaths;
             rawPaths.reserve(targets.size());
@@ -156,11 +167,12 @@ void StartDeepScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstrin
                 it.rule = PolicyGuard::RuleName(pol.ruleId);
                 it.reason = pol.reason;
                 if (!pol.canonical.empty()) it.canonical = pol.canonical;
-                PostScanItem(app, it.id, it, it.state == OccupancyState::NotFound, true);
+                PostScanItem(app, it.id, gen, it, it.state == OccupancyState::NotFound, true);
             }
             PostStatus(app, T(Str::StatusDeepDone));
-            if (app.hwnd && !app.shuttingDown.load(std::memory_order_acquire)) {
-                PostMessageW(app.hwnd, WM_APP_SCAN_DONE, 0, 0);
+            if (HWND target = app.hwnd.load(std::memory_order_acquire);
+                target && !app.shuttingDown.load(std::memory_order_acquire)) {
+                PostMessageW(target, WM_APP_SCAN_DONE, 0, 0);
             }
             doneFlag->store(true, std::memory_order_release);
             return;
@@ -250,12 +262,13 @@ void StartDeepScan(UiApp& app, const std::vector<std::pair<uint64_t, std::wstrin
                         }
                     }
                 }
-                PostScanItem(app, it.id, it, it.state == OccupancyState::NotFound, true);
+                PostScanItem(app, it.id, gen, it, it.state == OccupancyState::NotFound, true);
             }
         }
         PostStatus(app, T(Str::StatusDeepDone));
-        if (app.hwnd && !app.shuttingDown.load(std::memory_order_acquire)) {
-            PostMessageW(app.hwnd, WM_APP_SCAN_DONE, 0, 0);
+        if (HWND target = app.hwnd.load(std::memory_order_acquire);
+            target && !app.shuttingDown.load(std::memory_order_acquire)) {
+            PostMessageW(target, WM_APP_SCAN_DONE, 0, 0);
         }
         doneFlag->store(true, std::memory_order_release);
     });
@@ -329,20 +342,28 @@ void AddPaths(UiApp& app, const UiViewHooks& view, const std::vector<std::wstrin
         return;
     }
 
+    const uint64_t gen = app.nextScanGen++;
     for (auto& it : app.items) {
-        for (const auto& kv : toScan) if (kv.first == it.id) it.scanning = true;
+        for (const auto& kv : toScan) {
+            if (kv.first == it.id) {
+                it.scanning = true;
+                it.scanGen = gen;
+            }
+        }
     }
     if (view.refreshFiles) view.refreshFiles();
     SetStatus(app, T(Str::StatusScanning));
-    StartLocalScan(app, toScan);
+    StartLocalScan(app, toScan, gen);
 }
 
 void RescanAll(UiApp& app, const UiViewHooks& view) {
+    const uint64_t gen = app.nextScanGen++;
     std::vector<std::pair<uint64_t, std::wstring>> targets;
     for (auto& it : app.items) {
         if (it.verdict == Verdict::Deny) continue;
         it.scanned = false;
         it.scanning = true;
+        it.scanGen = gen;
         it.owners.clear();
         targets.emplace_back(it.id, it.path);
     }
@@ -350,7 +371,7 @@ void RescanAll(UiApp& app, const UiViewHooks& view) {
     if (view.refreshProcs) view.refreshProcs();
     if (targets.empty()) return;
     SetStatus(app, T(Str::StatusRescanning));
-    StartLocalScan(app, targets);
+    StartLocalScan(app, targets, gen);
 }
 
 void ApplyOpResult(UiApp& app, const UiViewHooks& view, const OpDone& done) {
@@ -683,6 +704,7 @@ void StartKillProcess(UiApp& app, const UiViewHooks& view, const UiOwner& owner,
 
 void ShutdownController(UiApp& app) {
     app.shuttingDown.store(true, std::memory_order_release);
+    StopUiPipeListener();
     app.worker.CancelActiveIo();
     if (app.opThread.joinable()) app.opThread.join();
     for (auto& task : app.scanThreads) {

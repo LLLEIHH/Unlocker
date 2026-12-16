@@ -63,6 +63,14 @@ bool OverlappedIo(HANDLE h, bool isWrite, void* buf, DWORD n, DWORD timeoutMs, D
     return true;
 }
 
+DWORD RemainingBudget(DWORD timeoutMs, ULONGLONG deadline) {
+    if (timeoutMs == INFINITE) return INFINITE;
+    const ULONGLONG now = GetTickCount64();
+    if (now >= deadline) return 0;
+    const ULONGLONG diff = deadline - now;
+    return diff > static_cast<ULONGLONG>(INFINITE - 1) ? (INFINITE - 1) : static_cast<DWORD>(diff);
+}
+
 std::string WideToUtf8(const std::wstring& s) { return Utf16ToUtf8(s); }
 
 }  // namespace
@@ -179,6 +187,7 @@ bool DecodeRequest(const std::string& text, IpcRequest* req, std::string* err) {
 }
 
 bool ReadFrame(HANDLE pipe, std::string* out, DWORD timeoutMs) {
+    const ULONGLONG deadline = (timeoutMs == INFINITE) ? 0 : (GetTickCount64() + timeoutMs);
     uint32_t len = 0;
     DWORD got = 0;
     if (!OverlappedIo(pipe, false, &len, 4, timeoutMs, &got) || got != 4) return false;
@@ -189,8 +198,13 @@ bool ReadFrame(HANDLE pipe, std::string* out, DWORD timeoutMs) {
     out->assign(len, '\0');
     DWORD total = 0;
     while (total < len) {
+        const DWORD rem = RemainingBudget(timeoutMs, deadline);
+        if (timeoutMs != INFINITE && rem == 0) {
+            SetLastError(ERROR_TIMEOUT);
+            return false;
+        }
         DWORD part = 0;
-        if (!OverlappedIo(pipe, false, out->data() + total, len - total, timeoutMs, &part) || part == 0) {
+        if (!OverlappedIo(pipe, false, out->data() + total, len - total, rem, &part) || part == 0) {
             return false;
         }
         total += part;
@@ -203,6 +217,7 @@ bool WriteFrame(HANDLE pipe, const std::string& jsonStr, DWORD timeoutMs) {
         SetLastError(ERROR_FILE_INVALID);
         return false;
     }
+    const ULONGLONG deadline = (timeoutMs == INFINITE) ? 0 : (GetTickCount64() + timeoutMs);
     const uint32_t len = static_cast<uint32_t>(jsonStr.size());
     DWORD wrote = 0;
     if (!OverlappedIo(pipe, true, const_cast<uint32_t*>(&len), 4, timeoutMs, &wrote) || wrote != 4) {
@@ -210,8 +225,13 @@ bool WriteFrame(HANDLE pipe, const std::string& jsonStr, DWORD timeoutMs) {
     }
     size_t total = 0;
     while (total < jsonStr.size()) {
+        const DWORD rem = RemainingBudget(timeoutMs, deadline);
+        if (timeoutMs != INFINITE && rem == 0) {
+            SetLastError(ERROR_TIMEOUT);
+            return false;
+        }
         const DWORD chunk = static_cast<DWORD>(std::min<size_t>(jsonStr.size() - total, 64 * 1024));
-        if (!OverlappedIo(pipe, true, const_cast<char*>(jsonStr.data() + total), chunk, timeoutMs, &wrote) ||
+        if (!OverlappedIo(pipe, true, const_cast<char*>(jsonStr.data() + total), chunk, rem, &wrote) ||
             wrote == 0) {
             return false;
         }
